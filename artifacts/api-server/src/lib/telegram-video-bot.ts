@@ -328,12 +328,19 @@ async function sendMessage(
   chatId: number,
   text: string,
   replyMarkup?: Record<string, unknown>,
+  replyToMessageId?: number,
 ): Promise<TelegramMessage> {
   return telegramCall<TelegramMessage>("sendMessage", {
     chat_id: chatId,
     text,
     reply_markup: replyMarkup ?? telegramBotMenuKeyboard(),
     disable_web_page_preview: true,
+    ...(replyToMessageId === undefined
+      ? {}
+      : {
+          reply_to_message_id: replyToMessageId,
+          allow_sending_without_reply: true,
+        }),
   });
 }
 
@@ -545,8 +552,9 @@ async function prepareVideo(
       file.duration != null ? ` · ${formatDuration(file.duration)}` : "";
     const status = await sendMessage(
       message.chat.id,
-      `Video received${reportedSize}${reportedDuration}. Preparing the upload. Compression starts after you choose a resolution; I’ll estimate the time as it encodes.`,
+      `Preparing your video${reportedSize}${reportedDuration}. Compression starts after you choose a resolution; I’ll estimate the time as it encodes.`,
       telegramBotMenuKeyboard(),
+      message.message_id,
     );
     preparation.statusMessageId = status.message_id;
 
@@ -645,7 +653,7 @@ async function prepareVideo(
     await editMessage(
       message.chat.id,
       status.message_id,
-      `Video received (${formatBytes(localFile.size)}). Checking its actual resolution before showing compression choices.`,
+      `Checking video details (${formatBytes(localFile.size)}) before showing compression choices.`,
     ).catch(() => undefined);
     let sourceInfo: VideoInfo;
     try {
@@ -713,6 +721,7 @@ async function prepareVideo(
         message.chat.id,
         `Your video is ready · original ${sourceInfo.width}×${sourceInfo.height}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or one of the lower sizes below. If no button appears, send a smaller custom size such as 360p or 640x360.`,
         resolutionKeyboard(sourceInfo.width, sourceInfo.height),
+        message.message_id,
       ).catch(() => undefined);
       if (fallback) pending.statusMessageId = fallback.message_id;
     });
@@ -781,6 +790,8 @@ async function prepareVideoFromUrl(
         : zipUrl
           ? `Downloading this public ZIP archive (maximum ${formatBytes(videoLimits.maxTelegramOutputBytes)}). It will be sent unchanged so you can extract the video.`
           : `Preparing this public ${siteName} video link (maximum ${videoLimits.maxInputSizeLabel}). You’ll choose an output resolution when the video is ready.`,
+      undefined,
+      message.message_id,
     );
     preparation.statusMessageId = status.message_id;
 
@@ -964,7 +975,7 @@ async function prepareVideoFromUrl(
     await editMessage(
       message.chat.id,
       status.message_id,
-      `Video downloaded (${formatBytes(localFile.size)}). Checking its actual resolution before showing compression choices.`,
+      `Checking linked video details (${formatBytes(localFile.size)}) before showing compression choices.`,
     ).catch(() => undefined);
     const sourceInfo = await inspectVideoInfo(inputPath, (child) => {
       preparation.child = child;
@@ -1022,6 +1033,7 @@ async function prepareVideoFromUrl(
         message.chat.id,
         `Your linked video is ready · original ${sourceInfo.width}×${sourceInfo.height}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or one of the lower sizes below. If no button appears, send a smaller custom size such as 360p or 640x360.`,
         resolutionKeyboard(sourceInfo.width, sourceInfo.height),
+        message.message_id,
       ).catch(() => undefined);
       if (fallback) pending.statusMessageId = fallback.message_id;
     });
@@ -2091,7 +2103,7 @@ async function runCompressionJob(
     await editMessage(
       pending.chatId,
       pending.statusMessageId,
-      `Done. The compressed video has been sent. Original: ${formatBytes(pending.fileSize)} · outcome: ${formatBytes(result.outputBytes)}.${result.removedSceneSeconds ? ` Removed ${result.removedSceneSeconds.toFixed(1)} seconds of frozen/blank scenes.` : ""}`,
+      "Done compressing.",
     ).catch(() => undefined);
   } catch (error) {
     logger.warn(
