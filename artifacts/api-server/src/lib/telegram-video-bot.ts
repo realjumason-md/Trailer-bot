@@ -1307,7 +1307,11 @@ async function handleMessage(
       );
       return;
     }
-    await sendMessage(message.chat.id, inboxHomeText(), inboxHomeKeyboard());
+    await sendMessage(
+      message.chat.id,
+      inboxHomeText(),
+      inboxHomeKeyboard(telegramInbox),
+    );
     return;
   }
 
