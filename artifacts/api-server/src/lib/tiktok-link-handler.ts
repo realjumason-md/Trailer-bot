@@ -42,13 +42,53 @@ export type TikTokDownloadErrorCode =
   | "unsupported-format"
   | "download-failed";
 
+const MAX_USER_ERROR_DETAIL_CHARS = 240;
+
+function sanitizeYtDlpErrorDetail(stderr: string): string | undefined {
+  const errorLine = stderr
+    .replace(/\u001B\[[0-9;]*m/gu, "")
+    .split(/\r\n|\n|\r/u)
+    .map((line) => line.trim())
+    .filter((line) => /\bERROR:\s*/iu.test(line))
+    .at(-1);
+  if (!errorLine) return undefined;
+
+  const detail = errorLine
+    .replace(/^.*?\bERROR:\s*/iu, "")
+    .replace(/https?:\/\/[^\s<>"'`]+/giu, "[link]")
+    .replace(
+      /\b(authorization|proxy-authorization)\s*[:=]\s*(?:[a-z]+\s+)?[^\s,;]+/giu,
+      "$1=[redacted]",
+    )
+    .replace(/\b(cookie|set-cookie)\s*[:=].*$/iu, "$1=[redacted]")
+    .replace(
+      /\b(password|passphrase|secret|(?:access[_ -]?)?token|api[_ -]?key|signature|sig)\s*[:=]\s*(?:bearer\s+)?[^\s,;]+/giu,
+      "$1=[redacted]",
+    )
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/giu, "Bearer [redacted]")
+    .replace(
+      /(?:[A-Za-z]:[\\/][^\s"'<>;]*|\/(?:[^\s"'<>;\/]+\/)*[^\s"'<>;\/]+)/gu,
+      "[path]",
+    )
+    .replace(/[\u0000-\u001F\u007F-\u009F]/gu, " ")
+    .replace(/\s+/gu, " ")
+    .trim();
+
+  return (
+    Array.from(detail).slice(0, MAX_USER_ERROR_DETAIL_CHARS).join("") ||
+    undefined
+  );
+}
+
 export class TikTokDownloadError extends Error {
   readonly code: TikTokDownloadErrorCode;
+  readonly detail: string | undefined;
 
-  constructor(code: TikTokDownloadErrorCode) {
+  constructor(code: TikTokDownloadErrorCode, stderr?: string) {
     super(code);
     this.name = "TikTokDownloadError";
     this.code = code;
+    this.detail = stderr == null ? undefined : sanitizeYtDlpErrorDetail(stderr);
   }
 }
 
@@ -175,39 +215,42 @@ export async function getCookiesRuntimeStatus(): Promise<
 export function tiktokFailureMessage(error: unknown): string {
   const code =
     error instanceof TikTokDownloadError ? error.code : "download-failed";
-  switch (code) {
-    case "too-large":
-      return `That TikTok video exceeds this bot's ${VIDEO_INPUT_LIMIT_LABEL} input limit.`;
-    case "timeout":
-      return "The TikTok download timed out. Try another video link.";
-    case "cancelled":
-      return "TikTok video download cancelled.";
-    case "public-only":
-      return "I can fetch public TikTok videos without signing in. For supported videos your account can view, a configured cookies file may help.";
-    case "auth-required":
-      return "That TikTok video needs a signed-in session. Update YTDLP_COOKIES_FILE with a fresh Netscape cookies.txt from an account that can view it.";
-    case "geo-blocked":
-      return "That TikTok video isn't available from this server's region.";
-    case "drm-protected":
-      return "That TikTok video is DRM-protected, which this bot cannot download.";
-    case "access-denied":
-      return "The TikTok link refused public access or the video is no longer available. Check that the link can be opened without signing in.";
-    case "extractor-missing":
-      return "yt-dlp does not currently recognize that TikTok page. Try again after the site's extractor is updated.";
-    case "rate-limited":
-      return "TikTok temporarily rate-limited this request. Wait a bit, then try again.";
-    case "format-unavailable":
-    case "downloader-missing":
-      return code === "downloader-missing"
-        ? "TikTok downloads are unavailable because yt-dlp is missing from this deployment."
-        : "TikTok did not provide a video format this bot can process.";
-    case "temporary-failure":
-      return "TikTok is temporarily unavailable. Wait a bit, then try again.";
-    case "unsupported-format":
-      return "TikTok did not provide a supported video format for that post.";
-    default:
-      return "I couldn't fetch that TikTok video. It may be private, unavailable, or blocked.";
-  }
+  const message = (() => {
+    switch (code) {
+      case "too-large":
+        return `That TikTok video exceeds this bot's ${VIDEO_INPUT_LIMIT_LABEL} input limit.`;
+      case "timeout":
+        return "The TikTok download timed out. Try another video link.";
+      case "cancelled":
+        return "TikTok video download cancelled.";
+      case "public-only":
+        return "I can fetch public TikTok videos without signing in. For supported videos your account can view, a configured cookies file may help.";
+      case "auth-required":
+        return "That TikTok video needs a signed-in session. Update YTDLP_COOKIES_FILE with a fresh Netscape cookies.txt from an account that can view it.";
+      case "geo-blocked":
+        return "That TikTok video isn't available from this server's region.";
+      case "drm-protected":
+        return "That TikTok video is DRM-protected, which this bot cannot download.";
+      case "access-denied":
+        return "The TikTok link refused public access or the video is no longer available. Check that the link can be opened without signing in.";
+      case "extractor-missing":
+        return "yt-dlp does not currently recognize that TikTok page. Try again after the site's extractor is updated.";
+      case "rate-limited":
+        return "TikTok temporarily rate-limited this request. Wait a bit, then try again.";
+      case "format-unavailable":
+      case "downloader-missing":
+        return code === "downloader-missing"
+          ? "TikTok downloads are unavailable because yt-dlp is missing from this deployment."
+          : "TikTok did not provide a video format this bot can process.";
+      case "temporary-failure":
+        return "TikTok is temporarily unavailable. Wait a bit, then try again.";
+      case "unsupported-format":
+        return "TikTok did not provide a supported video format for that post.";
+      default:
+        return "I couldn't fetch that TikTok video. It may be private, unavailable, or blocked.";
+    }
+  })();
+  return appendFetcherDetail(error, message);
 }
 
 export function publicVideoFailureMessage(
@@ -218,41 +261,50 @@ export function publicVideoFailureMessage(
     siteName === "video page" ? "video page" : `${siteName} page`;
   const code =
     error instanceof TikTokDownloadError ? error.code : "download-failed";
-  switch (code) {
-    case "too-large":
-      return `That video exceeds this bot's ${VIDEO_INPUT_LIMIT_LABEL} input limit.`;
-    case "timeout":
-      return "The video download timed out. Try another link.";
-    case "cancelled":
-      return "Video download cancelled.";
-    case "public-only":
-      return `I couldn't access that ${pageLabel}. It may be private, age-restricted, or require a sign-in. I can only fetch public videos without signing in; a cookies file only works for content your account is allowed to view.`;
-    case "auth-required":
-      return `That ${pageLabel} needs a signed-in session. Provide a fresh Netscape cookies.txt through YTDLP_COOKIES_FILE or YTDLP_COOKIES_CONTENT, using an account allowed to view it.`;
-    case "geo-blocked":
-      return `That video from ${siteName} isn't available from this server's region.`;
-    case "drm-protected":
-      return "This video is DRM-protected, which the bot does not support.";
-    case "access-denied":
-      return `The ${pageLabel} link was denied to the bot's server or has expired. It may still work in a browser or download app. Use a link the host permits for server downloads, or upload the video.`;
-    case "extractor-missing":
-      return `yt-dlp does not currently recognize a supported extractor for that ${pageLabel}.`;
-    case "rate-limited":
-      return `${siteName} temporarily rate-limited this request. Wait a bit, then try again.`;
-    case "format-unavailable":
-    case "downloader-missing":
-      return code === "downloader-missing"
-        ? "Public video-page downloads are unavailable because yt-dlp is missing from this deployment."
-        : `That ${pageLabel} did not provide a video format this bot can process.`;
-    case "temporary-failure":
-      return `The ${siteName} download service appears to be temporarily unavailable. Try again later.`;
-    case "unsupported-format":
-      return "That page did not provide a supported video format.";
-    case "invalid-link":
-      return "Send a public HTTP or HTTPS video link.";
-    default:
-      return "I couldn't extract a video from that page. It may be unsupported, unavailable, or blocking automated downloads.";
-  }
+  const message = (() => {
+    switch (code) {
+      case "too-large":
+        return `That video exceeds this bot's ${VIDEO_INPUT_LIMIT_LABEL} input limit.`;
+      case "timeout":
+        return "The video download timed out. Try another link.";
+      case "cancelled":
+        return "Video download cancelled.";
+      case "public-only":
+        return `I couldn't access that ${pageLabel}. It may be private, age-restricted, or require a sign-in. I can only fetch public videos without signing in; a cookies file only works for content your account is allowed to view.`;
+      case "auth-required":
+        return `That ${pageLabel} needs a signed-in session. Provide a fresh Netscape cookies.txt through YTDLP_COOKIES_FILE or YTDLP_COOKIES_CONTENT, using an account allowed to view it.`;
+      case "geo-blocked":
+        return `That video from ${siteName} isn't available from this server's region.`;
+      case "drm-protected":
+        return "This video is DRM-protected, which the bot does not support.";
+      case "access-denied":
+        return `The ${pageLabel} link was denied to the bot's server or has expired. It may still work in a browser or download app. Use a link the host permits for server downloads, or upload the video.`;
+      case "extractor-missing":
+        return `yt-dlp does not currently recognize a supported extractor for that ${pageLabel}.`;
+      case "rate-limited":
+        return `${siteName} temporarily rate-limited this request. Wait a bit, then try again.`;
+      case "format-unavailable":
+      case "downloader-missing":
+        return code === "downloader-missing"
+          ? "Public video-page downloads are unavailable because yt-dlp is missing from this deployment."
+          : `That ${pageLabel} did not provide a video format this bot can process.`;
+      case "temporary-failure":
+        return `The ${siteName} download service appears to be temporarily unavailable. Try again later.`;
+      case "unsupported-format":
+        return "That page did not provide a supported video format.";
+      case "invalid-link":
+        return "Send a public HTTP or HTTPS video link.";
+      default:
+        return "I couldn't extract a video from that page. It may be unsupported, unavailable, or blocking automated downloads.";
+    }
+  })();
+  return appendFetcherDetail(error, message);
+}
+
+function appendFetcherDetail(error: unknown, message: string): string {
+  return error instanceof TikTokDownloadError && error.detail
+    ? `${message}\n\nFetcher detail: ${error.detail}`
+    : message;
 }
 
 function parseYtDlpProgressLine(
@@ -545,7 +597,10 @@ async function runYtDlp(
           finish(new TikTokDownloadError("timeout"));
         } else if (code !== 0) {
           finish(
-            new TikTokDownloadError(classifyYtDlpFailure(stderr, cookiesFile)),
+            new TikTokDownloadError(
+              classifyYtDlpFailure(stderr, cookiesFile),
+              stderr,
+            ),
           );
         } else {
           finish();
