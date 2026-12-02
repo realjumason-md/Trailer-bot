@@ -28,10 +28,22 @@ import {
 } from "./video-submission-limits";
 import { parseRestartNotificationChatId } from "./restart-notification";
 import {
-  MAX_TELEGRAM_INBOX_MESSAGES,
   TelegramInboxStore,
   type TelegramInboxMessage,
 } from "./telegram-inbox";
+import {
+  inboxHomeKeyboard,
+  inboxHomeText,
+  inboxUserLabel,
+  inboxUserScreen,
+  inboxUsersScreen,
+} from "./telegram-inbox-screens";
+import {
+  formatBytes,
+  formatCountdown,
+  formatDuration,
+} from "./telegram-format";
+import { parseLocalBotApiPort } from "./server-port";
 import {
   telegramBotMenuCommand,
   telegramBotMenuKeyboard,
@@ -221,10 +233,6 @@ type ActiveJob = {
   attemptStartedAt: number;
 };
 
-const LOCAL_API_PORT = Number(
-  process.env["TELEGRAM_LOCAL_API_PORT"] ?? "18081",
-);
-const LOCAL_API_ROOT = `http://127.0.0.1:${LOCAL_API_PORT}`;
 const BOT_DATA_DIR = path.resolve(
   process.env["BOT_DATA_DIR"] ?? path.join(tmpdir(), "telegram-video-bot"),
 );
@@ -238,13 +246,13 @@ const pendingInboxReplies = new Map<
   number,
   { userId: number; promptMessageId: number }
 >();
-const INBOX_USERS_PER_PAGE = 8;
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const LONG_TELEGRAM_FILE_TIMEOUT_MS = 12 * 60 * 60 * 1_000;
 const JOB_ARTIFACT_CLEANUP_INTERVAL_MS = 30 * 60 * 1_000;
 const videoSubmissions = new Map<number, number[]>();
 
 let botToken = "";
+let localApiPort = 18_081;
 let stopping = false;
 let localApiProcess: ChildProcess | null = null;
 let activeJob: ActiveJob | null = null;
@@ -277,7 +285,7 @@ function makeSessionKey(chatId: number, userId: number): string {
 }
 
 function localBotApiUrl(method: string): string {
-  return `${LOCAL_API_ROOT}/bot${botToken}/${method}`;
+  return `http://127.0.0.1:${localApiPort}/bot${botToken}/${method}`;
 }
 
 function transportCauseCode(error: unknown): string | undefined {
@@ -1099,32 +1107,6 @@ async function prepareVideoFromUrl(
   }
 }
 
-function formatBytes(bytes: number): string {
-  const gigabytes = bytes / 1_000_000_000;
-  if (gigabytes >= 1) return `${gigabytes.toFixed(2)} GB`;
-  return `${(bytes / 1_000_000).toFixed(1)} MB`;
-}
-
-function formatDuration(seconds: number): string {
-  const totalSeconds = Math.max(0, Math.round(seconds));
-  const hours = Math.floor(totalSeconds / 3_600);
-  const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  const remainder = totalSeconds % 60;
-  if (hours > 0) return minutes > 0 ? `${hours}h ${minutes}m` : `${hours}h`;
-  if (minutes > 0) return `${minutes}m`;
-  return `${remainder}s`;
-}
-
-function formatCountdown(seconds: number): string {
-  const totalSeconds = Math.max(0, Math.ceil(seconds));
-  const hours = Math.floor(totalSeconds / 3_600);
-  const minutes = Math.floor((totalSeconds % 3_600) / 60);
-  const remainder = totalSeconds % 60;
-  return [hours, minutes, remainder]
-    .map((part) => String(part).padStart(2, "0"))
-    .join(":");
-}
-
 function describeCompressionStatus(job: ActiveJob): string {
   const percent = `${job.progressPercent}%`;
   const eta =
@@ -1189,139 +1171,6 @@ function ownerInboxKeyboard(): Record<string, unknown> {
   return telegramBotMenuKeyboard();
 }
 
-function inboxHomeKeyboard(): Record<string, unknown> {
-  const userCount = telegramInbox.listUsers(MAX_TELEGRAM_INBOX_MESSAGES).length;
-  return {
-    inline_keyboard: [
-      [
-        {
-          text: `👥 Users (${userCount})`,
-          callback_data: "inbox:users:0",
-        },
-      ],
-    ],
-  };
-}
-
-function inboxHomeText(): string {
-  return [
-    "Owner inbox",
-    "",
-    "Browse recent private-chat users, view their messages, and reply from here.",
-    `The inbox keeps up to ${MAX_TELEGRAM_INBOX_MESSAGES} recent messages.`,
-  ].join("\n");
-}
-
-function inboxUserLabel(user: {
-  firstName: string;
-  username?: string;
-}): string {
-  return (user.username ? `@${user.username}` : user.firstName)
-    .replace(/\s+/gu, " ")
-    .slice(0, 40);
-}
-
-function inboxUsersScreen(page: number): {
-  text: string;
-  replyMarkup: Record<string, unknown>;
-} {
-  const allUsers = telegramInbox.listUsers(MAX_TELEGRAM_INBOX_MESSAGES);
-  const pageCount = Math.max(
-    1,
-    Math.ceil(allUsers.length / INBOX_USERS_PER_PAGE),
-  );
-  const selectedPage = Math.min(Math.max(0, page), pageCount - 1);
-  const users = allUsers.slice(
-    selectedPage * INBOX_USERS_PER_PAGE,
-    (selectedPage + 1) * INBOX_USERS_PER_PAGE,
-  );
-  const rows = users.map((user) => [
-    {
-      text: `${inboxUserLabel(user)} · ${user.messageCount}`,
-      callback_data: `inbox:user:${user.userId}:${selectedPage}`,
-    },
-  ]);
-  const navigation = [];
-  if (selectedPage > 0) {
-    navigation.push({
-      text: "◀ Previous",
-      callback_data: `inbox:users:${selectedPage - 1}`,
-    });
-  }
-  if (selectedPage + 1 < pageCount) {
-    navigation.push({
-      text: "Next ▶",
-      callback_data: `inbox:users:${selectedPage + 1}`,
-    });
-  }
-  if (navigation.length > 0) rows.push(navigation);
-  rows.push([{ text: "Inbox menu", callback_data: "inbox:home" }]);
-
-  return {
-    text:
-      allUsers.length === 0
-        ? "No recent private-chat users have messaged the bot yet."
-        : `Recent users · page ${selectedPage + 1}/${pageCount}\nSelect a user to view recent messages and reply.\n\n${allUsers.length} user(s) in the latest ${MAX_TELEGRAM_INBOX_MESSAGES} messages.`,
-    replyMarkup: { inline_keyboard: rows },
-  };
-}
-
-function formatInboxTimestamp(timestamp: number): string {
-  return `${new Date(timestamp).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
-
-function formatInboxUser(user: {
-  userId: number;
-  firstName: string;
-  username?: string;
-  messageCount: number;
-  lastMessageAt: number;
-}): string {
-  const handle = inboxUserLabel(user);
-  return `${handle} · ID ${user.userId} · ${user.messageCount} message(s) · last seen ${formatInboxTimestamp(user.lastMessageAt)}`;
-}
-
-function inboxUserScreen(
-  userId: number,
-  page: number,
-): { text: string; replyMarkup: Record<string, unknown> } | null {
-  const user = telegramInbox.getUser(userId);
-  if (!user) return null;
-  const messages = telegramInbox.getMessages(userId, 5);
-  const conversation = messages.map((entry) => {
-    const fileDetails = [
-      entry.fileName,
-      entry.fileSize == null ? undefined : formatBytes(entry.fileSize),
-    ]
-      .filter(Boolean)
-      .join(" · ");
-    const content = entry.text.replace(/\s+/gu, " ").slice(0, 450);
-    const details = [fileDetails, content].filter(Boolean).join(" — ");
-    return `${formatInboxTimestamp(entry.receivedAt)} · ${entry.contentType}${details ? ` · ${details}` : ""}`;
-  });
-
-  return {
-    text: `${formatInboxUser(user)}\n\nRecent messages (latest 5; long text is shortened):\n${conversation.join("\n\n") || "No messages saved."}`,
-    replyMarkup: {
-      inline_keyboard: [
-        [
-          {
-            text: "↩ Reply",
-            callback_data: `inbox:reply:${user.userId}`,
-          },
-        ],
-        [
-          {
-            text: "◀ Back to users",
-            callback_data: `inbox:users:${page}`,
-          },
-          { text: "Inbox menu", callback_data: "inbox:home" },
-        ],
-      ],
-    },
-  };
-}
-
 async function handleInboxCallback(
   callback: TelegramCallbackQuery,
 ): Promise<void> {
@@ -1342,14 +1191,14 @@ async function handleInboxCallback(
       message.chat.id,
       message.message_id,
       inboxHomeText(),
-      inboxHomeKeyboard(),
+      inboxHomeKeyboard(telegramInbox),
     );
     return;
   }
 
   const usersMatch = data.match(/^inbox:users:(\d+)$/u);
   if (usersMatch) {
-    const screen = inboxUsersScreen(Number(usersMatch[1]));
+    const screen = inboxUsersScreen(telegramInbox, Number(usersMatch[1]));
     await answerCallback(callback.id);
     await editMessage(
       message.chat.id,
@@ -1362,7 +1211,11 @@ async function handleInboxCallback(
 
   const userMatch = data.match(/^inbox:user:(\d+):(\d+)$/u);
   if (userMatch) {
-    const screen = inboxUserScreen(Number(userMatch[1]), Number(userMatch[2]));
+    const screen = inboxUserScreen(
+      telegramInbox,
+      Number(userMatch[1]),
+      Number(userMatch[2]),
+    );
     await answerCallback(
       callback.id,
       screen
@@ -1454,7 +1307,11 @@ async function handleMessage(
       );
       return;
     }
-    await sendMessage(message.chat.id, inboxHomeText(), inboxHomeKeyboard());
+    await sendMessage(
+      message.chat.id,
+      inboxHomeText(),
+      inboxHomeKeyboard(telegramInbox),
+    );
     return;
   }
 
@@ -2190,7 +2047,7 @@ function startLocalBotApi(
     "telegram-bot-api",
     [
       "--local",
-      `--http-port=${LOCAL_API_PORT}`,
+      `--http-port=${localApiPort}`,
       "--http-ip-address=127.0.0.1",
       `--dir=${BOT_API_DATA_DIR}`,
       `--temp-dir=${BOT_API_TEMP_DIR}`,
@@ -2329,10 +2186,8 @@ export async function startTelegramVideoBot(
       "TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID, and TELEGRAM_API_HASH are required.",
     );
   }
-  if (!Number.isInteger(LOCAL_API_PORT) || LOCAL_API_PORT < 1024) {
-    throw new Error("TELEGRAM_LOCAL_API_PORT must be a valid port number.");
-  }
 
+  localApiPort = parseLocalBotApiPort(process.env["TELEGRAM_LOCAL_API_PORT"]);
   botToken = token;
   stopping = false;
   await Promise.all([
@@ -2372,7 +2227,7 @@ export async function startTelegramVideoBot(
     logger.info(
       {
         username: bot.username ?? "configured bot",
-        localApiPort: LOCAL_API_PORT,
+        localApiPort,
       },
       "Telegram video compressor is ready",
     );
