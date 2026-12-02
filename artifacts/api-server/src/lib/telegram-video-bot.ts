@@ -44,6 +44,7 @@ import {
   formatDuration,
 } from "./telegram-format";
 import { parseLocalBotApiPort } from "./server-port";
+import { queueTelegramStatusUpdate } from "./telegram-status-update";
 import {
   telegramBotMenuCommand,
   telegramBotMenuKeyboard,
@@ -185,6 +186,7 @@ type PendingVideo = {
   fileName: string;
   filePath: string;
   statusMessageId: number;
+  statusUpdateQueue?: Promise<void>;
   // This deadline applies only while a resolution choice is waiting from the user.
   // A selected video stays valid in the compression queue, and unresolved choices
   // get their deadline extended while a compression is active or queued.
@@ -363,6 +365,33 @@ async function editMessage(
     message_id: messageId,
     text,
     ...(replyMarkup ? { reply_markup: replyMarkup } : {}),
+  });
+}
+
+function updatePendingStatus(
+  pending: PendingVideo,
+  text: string,
+  replyMarkup?: Record<string, unknown>,
+): Promise<void> {
+  return queueTelegramStatusUpdate(pending, text, replyMarkup, {
+    edit: editMessage,
+    send: sendMessage,
+    onEditFailure: (error) => {
+      logger.warn(
+        { code: errorName(error), chatId: pending.chatId },
+        "Could not edit the video status message; posted a replacement reply",
+      );
+    },
+    onFallbackFailure: (editError, sendError) => {
+      logger.warn(
+        {
+          editCode: errorName(editError),
+          sendCode: errorName(sendError),
+          chatId: pending.chatId,
+        },
+        "Could not update or replace the video status message",
+      );
+    },
   });
 }
 
@@ -1783,17 +1812,15 @@ async function beginCompression(
   if (activeJob) {
     if (!compressionQueue.enqueue({ pending, resolution })) {
       pendingVideos.set(pending.id, pending);
-      await editMessage(
-        pending.chatId,
-        pending.statusMessageId,
+      await updatePendingStatus(
+        pending,
         "The compression queue is full. Your video is still ready; try again when a queued video finishes.",
         resolutionKeyboard(pending.sourceWidth, pending.sourceHeight),
       ).catch(() => undefined);
       return;
     }
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
+    await updatePendingStatus(
+      pending,
       `Added to the compression queue at position ${compressionQueue.size + 1}. Your ${resolution.label} video will start after the current job.`,
     ).catch(() => undefined);
     return;
@@ -1818,11 +1845,7 @@ async function beginCompression(
     attemptStartedAt: Date.now(),
   };
   activeJob = job;
-  await editMessage(
-    pending.chatId,
-    pending.statusMessageId,
-    job.statusText,
-  ).catch(() => undefined);
+  await updatePendingStatus(pending, job.statusText).catch(() => undefined);
 
   void runCompressionJob(job, pending, resolution);
 }
@@ -1864,11 +1887,7 @@ async function runCompressionJob(
       );
     }
 
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
-      job.statusText,
-    ).catch(() => undefined);
+    await updatePendingStatus(pending, job.statusText).catch(() => undefined);
 
     let lastUpdatePercent = -10;
     let lastMessageAt = Date.now();
@@ -1882,11 +1901,7 @@ async function runCompressionJob(
         job.progressPercent = 0;
         job.etaDeadlineAt = null;
         job.statusText = `Original size ${formatBytes(job.sourceBytes)} · compressing ${resolution.label} for a ${formatDuration(info.durationSeconds)} video. Measuring encoding speed; the estimate appears after 5% progress and at least 1 minute.`;
-        void editMessage(
-          pending.chatId,
-          pending.statusMessageId,
-          job.statusText,
-        ).catch(() => undefined);
+        void updatePendingStatus(pending, job.statusText);
       },
       onProcess: (child) => {
         job.child = child;
@@ -1918,11 +1933,7 @@ async function runCompressionJob(
         ) {
           lastUpdatePercent = job.progressPercent;
           lastMessageAt = now;
-          void editMessage(
-            pending.chatId,
-            pending.statusMessageId,
-            job.statusText,
-          ).catch(() => undefined);
+          void updatePendingStatus(pending, job.statusText);
         }
       },
     });
@@ -1931,11 +1942,10 @@ async function runCompressionJob(
       throw new VideoProcessingError("Compression was cancelled.", "cancelled");
     }
 
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
+    await updatePendingStatus(
+      pending,
       `Compression finished (${result.width}×${result.height}). Original: ${formatBytes(pending.fileSize)} · compressed: ${formatBytes(result.outputBytes)}.${result.removedSceneSeconds ? ` Removed ${result.removedSceneSeconds.toFixed(1)} seconds of frozen/blank scenes.` : ""} Sending it to Telegram...`,
-    ).catch(() => undefined);
+    );
 
     await telegramCall(
       "sendVideo",
@@ -1957,11 +1967,9 @@ async function runCompressionJob(
       LONG_TELEGRAM_FILE_TIMEOUT_MS,
     );
 
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
-      "Done compressing.",
-    ).catch(() => undefined);
+    await updatePendingStatus(pending, "Done compressing.").catch(
+      () => undefined,
+    );
   } catch (error) {
     logger.warn(
       { code: errorName(error), chatId: job.chatId },
@@ -1996,12 +2004,7 @@ async function runCompressionJob(
         resolution,
       );
       try {
-        await editMessage(
-          pending.chatId,
-          pending.statusMessageId,
-          message,
-          keyboard,
-        );
+        await updatePendingStatus(pending, message, keyboard);
       } catch {
         const fallback = await sendMessage(
           pending.chatId,
@@ -2015,9 +2018,8 @@ async function runCompressionJob(
         error instanceof VideoProcessingError
           ? error.message
           : "The video could not be processed. Please try again.";
-      await editMessage(
-        pending.chatId,
-        pending.statusMessageId,
+      await updatePendingStatus(
+        pending,
         job.cancelled ? "Compression cancelled." : userMessage,
       ).catch(() => undefined);
     }
