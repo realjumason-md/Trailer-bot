@@ -282,7 +282,7 @@ test("extracts public video pages through the guarded yt-dlp proxy", async () =>
   }
 });
 
-test("classifies yt-dlp failures without exposing raw extractor output", async () => {
+test("classifies yt-dlp failures and preserves sanitized detail", async () => {
   const testDir = await mkdtemp(path.join(tmpdir(), "ytdlp-error-codes-"));
   const executable = path.join(testDir, "fake-yt-dlp");
   const previousPath = process.env["YT_DLP_PATH"];
@@ -302,14 +302,20 @@ test("classifies yt-dlp failures without exposing raw extractor output", async (
     ],
     ["ERROR: Requested format is not available", "format-unavailable"],
     ["ERROR: HTTP Error 503: Service Unavailable", "temporary-failure"],
+    [
+      "ERROR: Failed to fetch https://cdn.example/video?token=secret123 using /home/bot/cookies.txt",
+      "download-failed",
+      "Failed to fetch [link] using [path]",
+    ],
   ];
   try {
-    for (const [stderr, expectedCode] of cases) {
+    for (const [stderr, expectedCode, expectedDetail] of cases) {
       await writeFile(
         executable,
         `#!/bin/sh\nprintf '%s\\n' '${stderr}' >&2\nexit 1\n`,
       );
       await chmod(executable, 0o700);
+      let caughtError;
       await assert.rejects(
         downloadPublicSiteVideo(
           "https://1.1.1.1/video/example",
@@ -320,10 +326,15 @@ test("classifies yt-dlp failures without exposing raw extractor output", async (
             onProgress: () => undefined,
           },
         ),
-        (error) =>
-          error instanceof TikTokDownloadError && error.code === expectedCode,
+        (error) => {
+          caughtError = error;
+          return (
+            error instanceof TikTokDownloadError && error.code === expectedCode
+          );
+        },
         stderr,
       );
+      if (expectedDetail) assert.equal(caughtError.detail, expectedDetail);
     }
   } finally {
     if (previousPath === undefined) delete process.env["YT_DLP_PATH"];
@@ -380,4 +391,18 @@ test("limits user-facing errors to safe messages", () => {
     publicVideoFailureMessage(new Error("extractor output with private data")),
     /extractor output with private data/,
   );
+  const detailedError = new TikTokDownloadError(
+    "download-failed",
+    "ERROR: Failed to fetch https://cdn.example/video?token=secret123 using /home/bot/cookies.txt",
+  );
+  const detailedMessage = publicVideoFailureMessage(detailedError);
+  assert.match(
+    detailedMessage,
+    /Fetcher detail: Failed to fetch \[link\] using \[path\]/,
+  );
+  assert.match(
+    tiktokFailureMessage(detailedError),
+    /Fetcher detail: Failed to fetch \[link\] using \[path\]/,
+  );
+  assert.doesNotMatch(detailedMessage, /secret123|cdn\.example|cookies\.txt/);
 });
