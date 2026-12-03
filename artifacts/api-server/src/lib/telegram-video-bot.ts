@@ -395,13 +395,16 @@ async function deleteTelegramMessage(
 function telegramStatusHandlers(status: TelegramStatusMessageState): {
   edit: typeof editMessage;
   send: typeof sendMessage;
+  remove: typeof deleteTelegramMessage;
   onInitialSendFailure: (error: unknown) => void;
+  onDeleteFailure: (messageId: number, error: unknown) => void;
   onEditFailure: (error: unknown) => void;
   onFallbackFailure: (editError: unknown, sendError: unknown) => void;
 } {
   return {
     edit: editMessage,
     send: sendMessage,
+    remove: deleteTelegramMessage,
     onInitialSendFailure: (error) => {
       logger.warn(
         { code: errorName(error), chatId: status.chatId },
@@ -411,7 +414,13 @@ function telegramStatusHandlers(status: TelegramStatusMessageState): {
     onEditFailure: (error) => {
       logger.warn(
         { code: errorName(error), chatId: status.chatId },
-        "Could not edit the video status message; posted a replacement reply",
+        "Could not edit the video status message",
+      );
+    },
+    onDeleteFailure: (messageId, error) => {
+      logger.warn(
+        { code: errorName(error), chatId: status.chatId, messageId },
+        "Could not delete a superseded video status message",
       );
     },
     onFallbackFailure: (editError, sendError) => {

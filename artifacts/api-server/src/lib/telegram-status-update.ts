@@ -5,6 +5,7 @@ export type TelegramStatusMessageState = {
   statusMessageIds: number[];
   statusUpdateQueue?: Promise<void>;
   statusCompleted?: boolean;
+  statusFallbackSent?: boolean;
 };
 
 type TelegramStatusMessage = {
@@ -24,9 +25,11 @@ type TelegramStatusUpdateHandlers = {
     replyMarkup?: Record<string, unknown>,
     replyToMessageId?: number,
   ) => Promise<TelegramStatusMessage>;
+  remove?: (chatId: number, messageId: number) => Promise<void>;
   onInitialSendFailure?: (error: unknown) => void;
   onEditFailure?: (error: unknown) => void;
   onFallbackFailure?: (editError: unknown, sendError: unknown) => void;
+  onDeleteFailure?: (messageId: number, error: unknown) => void;
 };
 
 export function rememberTelegramStatusMessage(
@@ -73,6 +76,9 @@ export function queueTelegramStatusUpdate(
           replyMarkup,
         );
       } catch (editError) {
+        handlers.onEditFailure?.(editError);
+        if (state.statusFallbackSent) return false;
+
         try {
           const replacement = await handlers.send(
             state.chatId,
@@ -80,8 +86,32 @@ export function queueTelegramStatusUpdate(
             replyMarkup,
             state.sourceMessageId,
           );
+          state.statusFallbackSent = true;
           rememberTelegramStatusMessage(state, replacement.message_id);
-          handlers.onEditFailure?.(editError);
+
+          if (handlers.remove) {
+            const previousMessageIds = [
+              ...new Set(
+                state.statusMessageIds.filter(
+                  (messageId) => messageId !== replacement.message_id,
+                ),
+              ),
+            ];
+            const results = await Promise.allSettled(
+              previousMessageIds.map((messageId) =>
+                handlers.remove?.(state.chatId, messageId),
+              ),
+            );
+            const failedIds: number[] = [];
+            results.forEach((result, index) => {
+              if (result.status !== "rejected") return;
+              const messageId = previousMessageIds[index];
+              if (messageId == null) return;
+              failedIds.push(messageId);
+              handlers.onDeleteFailure?.(messageId, result.reason);
+            });
+            state.statusMessageIds = [replacement.message_id, ...failedIds];
+          }
           return true;
         } catch (sendError) {
           handlers.onFallbackFailure?.(editError, sendError);
@@ -108,7 +138,7 @@ export async function finishTelegramStatus(
     replyMarkup,
     handlers,
   );
-  if (!delivered || state.statusMessageId == null) return false;
+  if (state.statusMessageId == null) return false;
 
   state.statusCompleted = true;
   const finalMessageId = state.statusMessageId;
@@ -129,5 +159,5 @@ export async function finishTelegramStatus(
   });
 
   state.statusMessageIds = [finalMessageId, ...failedIds];
-  return true;
+  return delivered;
 }

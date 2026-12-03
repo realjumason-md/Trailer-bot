@@ -60,10 +60,11 @@ test("sends the first status as a reply when no status message exists", async ()
   assert.deepEqual(state.statusMessageIds, [789]);
 });
 
-test("posts a reply when editing fails and edits that replacement next", async () => {
+test("posts one replied fallback, removes the old status, and edits the replacement", async () => {
   const state = makeState();
   const edits = [];
   const sends = [];
+  const removed = [];
   const editFailures = [];
   let shouldFailEdit = true;
 
@@ -76,6 +77,7 @@ test("posts a reply when editing fails and edits that replacement next", async (
       sends.push(args);
       return { message_id: 900 };
     },
+    remove: async (...args) => removed.push(args),
     onEditFailure: (error) => editFailures.push(error),
   });
   shouldFailEdit = false;
@@ -94,7 +96,44 @@ test("posts a reply when editing fails and edits that replacement next", async (
     [789, 900],
   );
   assert.equal(editFailures.length, 1);
-  assert.deepEqual(state.statusMessageIds, [789, 900]);
+  assert.deepEqual(removed, [[123, 789]]);
+  assert.deepEqual(state.statusMessageIds, [900]);
+});
+
+test("does not flood with repeated replacement messages when edits keep failing", async () => {
+  const state = makeState();
+  const sends = [];
+  const removed = [];
+  const handlers = {
+    edit: async () => {
+      throw new Error("edit failed");
+    },
+    send: async (...args) => {
+      sends.push(args);
+      return { message_id: 900 };
+    },
+    remove: async (...args) => removed.push(args),
+  };
+
+  const firstDelivered = await queueTelegramStatusUpdate(
+    state,
+    "First progress",
+    undefined,
+    handlers,
+  );
+  const secondDelivered = await queueTelegramStatusUpdate(
+    state,
+    "Second progress",
+    undefined,
+    handlers,
+  );
+
+  assert.equal(firstDelivered, true);
+  assert.equal(secondDelivered, false);
+  assert.deepEqual(sends, [[123, "First progress", undefined, 456]]);
+  assert.deepEqual(removed, [[123, 789]]);
+  assert.equal(state.statusMessageId, 900);
+  assert.deepEqual(state.statusMessageIds, [900]);
 });
 
 test("serializes status edits so a replacement ID is used by the next update", async () => {
@@ -267,9 +306,9 @@ test("does not delete statuses when the final status cannot be delivered", async
   );
 
   assert.equal(delivered, false);
-  assert.deepEqual(removed, []);
-  assert.deepEqual(state.statusMessageIds, [789, 900]);
-  assert.equal(state.statusCompleted, undefined);
+  assert.deepEqual(removed, [[123, 900]]);
+  assert.deepEqual(state.statusMessageIds, [789]);
+  assert.equal(state.statusCompleted, true);
 });
 
 test("keeps undeleted intermediate IDs when a deletion fails", async () => {
