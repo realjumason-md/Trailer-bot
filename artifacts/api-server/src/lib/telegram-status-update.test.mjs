@@ -1,13 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { queueTelegramStatusUpdate } from "./telegram-status-update.ts";
+import {
+  finishTelegramStatus,
+  queueTelegramStatusUpdate,
+} from "./telegram-status-update.ts";
 
 function makeState() {
   return {
     chatId: 123,
     sourceMessageId: 456,
     statusMessageId: 789,
+    statusMessageIds: [789],
   };
 }
 
@@ -27,6 +31,33 @@ test("edits the existing status message when Telegram accepts the edit", async (
   assert.deepEqual(edits, [[123, 789, "Compressing · 10%", undefined]]);
   assert.deepEqual(sends, []);
   assert.equal(state.statusMessageId, 789);
+});
+
+test("sends the first status as a reply when no status message exists", async () => {
+  const state = {
+    chatId: 123,
+    sourceMessageId: 456,
+    statusMessageIds: [],
+  };
+  const sends = [];
+
+  const delivered = await queueTelegramStatusUpdate(
+    state,
+    "Preparing",
+    undefined,
+    {
+      edit: async () => assert.fail("there is no message to edit"),
+      send: async (...args) => {
+        sends.push(args);
+        return { message_id: 789 };
+      },
+    },
+  );
+
+  assert.equal(delivered, true);
+  assert.deepEqual(sends, [[123, "Preparing", undefined, 456]]);
+  assert.equal(state.statusMessageId, 789);
+  assert.deepEqual(state.statusMessageIds, [789]);
 });
 
 test("posts a reply when editing fails and edits that replacement next", async () => {
@@ -63,6 +94,7 @@ test("posts a reply when editing fails and edits that replacement next", async (
     [789, 900],
   );
   assert.equal(editFailures.length, 1);
+  assert.deepEqual(state.statusMessageIds, [789, 900]);
 });
 
 test("serializes status edits so a replacement ID is used by the next update", async () => {
@@ -111,6 +143,7 @@ test("serializes status edits so a replacement ID is used by the next update", a
     [789, 900],
   );
   assert.equal(state.statusMessageId, 900);
+  assert.deepEqual(state.statusMessageIds, [789, 900]);
 });
 
 test("keeps the current message ID and reports failure if replacement cannot send", async () => {
@@ -130,4 +163,137 @@ test("keeps the current message ID and reports failure if replacement cannot sen
 
   assert.equal(state.statusMessageId, 789);
   assert.deepEqual(failures, [["edit failed", "send failed"]]);
+});
+
+test("keeps the final status and removes all earlier status replies", async () => {
+  const state = {
+    ...makeState(),
+    statusMessageId: 901,
+    statusMessageIds: [789, 900, 901],
+  };
+  const edits = [];
+  const removed = [];
+
+  const delivered = await finishTelegramStatus(
+    state,
+    "Done compressing.",
+    { inline_keyboard: [] },
+    {
+      edit: async (...args) => edits.push(args),
+      send: async () => ({ message_id: 902 }),
+    },
+    async (chatId, messageId) => removed.push([chatId, messageId]),
+  );
+
+  assert.equal(delivered, true);
+  assert.deepEqual(edits, [
+    [123, 901, "Done compressing.", { inline_keyboard: [] }],
+  ]);
+  assert.deepEqual(removed, [
+    [123, 789],
+    [123, 900],
+  ]);
+  assert.equal(state.statusMessageId, 901);
+  assert.deepEqual(state.statusMessageIds, [901]);
+  assert.equal(state.statusCompleted, true);
+
+  const updateAfterFinish = await queueTelegramStatusUpdate(
+    state,
+    "Stale progress",
+    undefined,
+    {
+      edit: async () => assert.fail("completed status should not be edited"),
+      send: async () =>
+        assert.fail("completed status should not send fallback"),
+    },
+  );
+  assert.equal(updateAfterFinish, false);
+});
+
+test("uses a replied fallback as final status and deletes the old messages", async () => {
+  const state = {
+    ...makeState(),
+    statusMessageIds: [789, 900],
+  };
+  const sends = [];
+  const removed = [];
+
+  const delivered = await finishTelegramStatus(
+    state,
+    "Done compressing.",
+    undefined,
+    {
+      edit: async () => {
+        throw new Error("edit failed");
+      },
+      send: async (...args) => {
+        sends.push(args);
+        return { message_id: 901 };
+      },
+    },
+    async (chatId, messageId) => removed.push([chatId, messageId]),
+  );
+
+  assert.equal(delivered, true);
+  assert.deepEqual(sends, [[123, "Done compressing.", undefined, 456]]);
+  assert.deepEqual(removed, [
+    [123, 789],
+    [123, 900],
+  ]);
+  assert.equal(state.statusMessageId, 901);
+  assert.deepEqual(state.statusMessageIds, [901]);
+});
+
+test("does not delete statuses when the final status cannot be delivered", async () => {
+  const state = {
+    ...makeState(),
+    statusMessageIds: [789, 900],
+  };
+  const removed = [];
+
+  const delivered = await finishTelegramStatus(
+    state,
+    "Done compressing.",
+    undefined,
+    {
+      edit: async () => {
+        throw new Error("edit failed");
+      },
+      send: async () => {
+        throw new Error("send failed");
+      },
+    },
+    async (chatId, messageId) => removed.push([chatId, messageId]),
+  );
+
+  assert.equal(delivered, false);
+  assert.deepEqual(removed, []);
+  assert.deepEqual(state.statusMessageIds, [789, 900]);
+  assert.equal(state.statusCompleted, undefined);
+});
+
+test("keeps undeleted intermediate IDs when a deletion fails", async () => {
+  const state = {
+    ...makeState(),
+    statusMessageId: 901,
+    statusMessageIds: [789, 900, 901],
+  };
+  const failures = [];
+
+  await finishTelegramStatus(
+    state,
+    "Done compressing.",
+    undefined,
+    {
+      edit: async () => undefined,
+      send: async () => ({ message_id: 902 }),
+    },
+    async (_chatId, messageId) => {
+      if (messageId === 900) throw new Error("delete failed");
+    },
+    (messageId, error) => failures.push([messageId, error.message]),
+  );
+
+  assert.deepEqual(state.statusMessageIds, [901, 900]);
+  assert.deepEqual(failures, [[900, "delete failed"]]);
 });
