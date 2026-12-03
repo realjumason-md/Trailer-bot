@@ -44,7 +44,12 @@ import {
   formatDuration,
 } from "./telegram-format";
 import { parseLocalBotApiPort } from "./server-port";
-import { queueTelegramStatusUpdate } from "./telegram-status-update";
+import {
+  finishTelegramStatus,
+  queueTelegramStatusUpdate,
+  rememberTelegramStatusMessage,
+  type TelegramStatusMessageState,
+} from "./telegram-status-update";
 import {
   telegramBotMenuCommand,
   telegramBotMenuKeyboard,
@@ -186,7 +191,9 @@ type PendingVideo = {
   fileName: string;
   filePath: string;
   statusMessageId: number;
+  statusMessageIds: number[];
   statusUpdateQueue?: Promise<void>;
+  statusCompleted?: boolean;
   // This deadline applies only while a resolution choice is waiting from the user.
   // A selected video stays valid in the compression queue, and unresolved choices
   // get their deadline extended while a compression is active or queued.
@@ -201,11 +208,15 @@ type PreparingVideo = {
   id: string;
   key: string;
   chatId: number;
+  sourceMessageId: number;
   source: "upload" | "url" | "tiktok";
   filePath?: string;
   fileSize?: number;
   durationSeconds?: number;
   statusMessageId?: number;
+  statusMessageIds: number[];
+  statusUpdateQueue?: Promise<void>;
+  statusCompleted?: boolean;
   startedAt: number;
   cancelled: boolean;
   abortController?: AbortController;
@@ -368,17 +379,38 @@ async function editMessage(
   });
 }
 
-function updatePendingStatus(
-  pending: PendingVideo,
-  text: string,
-  replyMarkup?: Record<string, unknown>,
+async function deleteTelegramMessage(
+  chatId: number,
+  messageId: number,
 ): Promise<void> {
-  return queueTelegramStatusUpdate(pending, text, replyMarkup, {
+  const deleted = await telegramCall<boolean>("deleteMessage", {
+    chat_id: chatId,
+    message_id: messageId,
+  });
+  if (!deleted) {
+    throw new Error("Telegram did not delete the intermediate status message.");
+  }
+}
+
+function telegramStatusHandlers(status: TelegramStatusMessageState): {
+  edit: typeof editMessage;
+  send: typeof sendMessage;
+  onInitialSendFailure: (error: unknown) => void;
+  onEditFailure: (error: unknown) => void;
+  onFallbackFailure: (editError: unknown, sendError: unknown) => void;
+} {
+  return {
     edit: editMessage,
     send: sendMessage,
+    onInitialSendFailure: (error) => {
+      logger.warn(
+        { code: errorName(error), chatId: status.chatId },
+        "Could not send the video status message",
+      );
+    },
     onEditFailure: (error) => {
       logger.warn(
-        { code: errorName(error), chatId: pending.chatId },
+        { code: errorName(error), chatId: status.chatId },
         "Could not edit the video status message; posted a replacement reply",
       );
     },
@@ -387,12 +419,43 @@ function updatePendingStatus(
         {
           editCode: errorName(editError),
           sendCode: errorName(sendError),
-          chatId: pending.chatId,
+          chatId: status.chatId,
         },
         "Could not update or replace the video status message",
       );
     },
-  });
+  };
+}
+
+function updateVideoStatus(
+  status: TelegramStatusMessageState,
+  text: string,
+  replyMarkup?: Record<string, unknown>,
+): Promise<boolean> {
+  return queueTelegramStatusUpdate(
+    status,
+    text,
+    replyMarkup,
+    telegramStatusHandlers(status),
+  );
+}
+
+function finishVideoStatus(
+  status: TelegramStatusMessageState,
+): Promise<boolean> {
+  return finishTelegramStatus(
+    status,
+    "Done compressing.",
+    { inline_keyboard: [] },
+    telegramStatusHandlers(status),
+    deleteTelegramMessage,
+    (messageId, error) => {
+      logger.warn(
+        { code: errorName(error), chatId: status.chatId, messageId },
+        "Could not delete an intermediate video status message",
+      );
+    },
+  );
 }
 
 async function answerCallback(
@@ -480,11 +543,16 @@ function outstandingVideoCount(): number {
   return ids.size;
 }
 
-function canPrepareAnotherVideo(chatId: number): boolean {
+function canPrepareAnotherVideo(
+  chatId: number,
+  replyToMessageId?: number,
+): boolean {
   if (!canAcceptVideo(outstandingVideoCount())) {
     void sendMessage(
       chatId,
       "The video queue is full. Please wait for one of the current videos to finish.",
+      undefined,
+      replyToMessageId,
     ).catch(() => undefined);
     return false;
   }
@@ -532,7 +600,11 @@ function startJobArtifactCleanup(): void {
   jobArtifactCleanupTimer.unref();
 }
 
-function canSubmitVideo(chatId: number, userId: number): boolean {
+function canSubmitVideo(
+  chatId: number,
+  userId: number,
+  replyToMessageId?: number,
+): boolean {
   const result = recordVideoSubmission(videoSubmissions, userId);
   if (result.allowed) return true;
 
@@ -545,6 +617,8 @@ function canSubmitVideo(chatId: number, userId: number): boolean {
   void sendMessage(
     chatId,
     `You’ve reached the limit of ${limitCount} video submissions ${limitName}. Please try again in about ${retryMinutes} minute${retryMinutes === 1 ? "" : "s"}.`,
+    undefined,
+    replyToMessageId,
   ).catch(() => undefined);
   return false;
 }
@@ -556,7 +630,7 @@ async function prepareVideo(
   const userId = message.from?.id;
   if (userId == null) return;
   const key = makeSessionKey(message.chat.id, userId);
-  if (!canPrepareAnotherVideo(message.chat.id)) return;
+  if (!canPrepareAnotherVideo(message.chat.id, message.message_id)) return;
 
   if (
     file.file_size != null &&
@@ -565,21 +639,25 @@ async function prepareVideo(
     await sendMessage(
       message.chat.id,
       `This bot accepts Telegram video uploads up to ${videoLimits.maxTelegramUploadSizeLabel}.`,
+      undefined,
+      message.message_id,
     );
     return;
   }
-  if (!canSubmitVideo(message.chat.id, userId)) return;
+  if (!canSubmitVideo(message.chat.id, userId, message.message_id)) return;
 
   const id = randomUUID();
   const preparation: PreparingVideo = {
     id,
     key,
     chatId: message.chat.id,
+    sourceMessageId: message.message_id,
     source: "upload",
     fileSize: file.file_size,
     durationSeconds: file.duration,
     startedAt: Date.now(),
     cancelled: false,
+    statusMessageIds: [],
   };
   preparingVideos.set(id, preparation);
   try {
@@ -593,7 +671,7 @@ async function prepareVideo(
       telegramBotMenuKeyboard(),
       message.message_id,
     );
-    preparation.statusMessageId = status.message_id;
+    rememberTelegramStatusMessage(preparation, status.message_id);
 
     let fetched: { file_path?: string };
     try {
@@ -627,9 +705,8 @@ async function prepareVideo(
         { code: errorName(error) },
         "Could not prepare an uploaded video",
       );
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Telegram couldn't retrieve this upload, so it didn't enter the compression queue. It didn't cancel any other video. Please send it again or try a direct video link.",
       ).catch(() => undefined);
       return;
@@ -637,18 +714,16 @@ async function prepareVideo(
 
     if (preparation.cancelled) {
       if (fetched.file_path) await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Upload preparation cancelled.",
       ).catch(() => undefined);
       return;
     }
 
     if (!fetched.file_path || !path.isAbsolute(fetched.file_path)) {
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Telegram did not return a local video file. The local Bot API server must be running for large uploads.",
       );
       return;
@@ -658,9 +733,8 @@ async function prepareVideo(
         .resolve(fetched.file_path)
         .startsWith(`${path.resolve(BOT_API_DATA_DIR)}${path.sep}`)
     ) {
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "The local Bot API server returned a file outside its configured storage. Please check its file storage settings.",
       );
       return;
@@ -669,27 +743,24 @@ async function prepareVideo(
     const localFile = await stat(fetched.file_path).catch(() => null);
     if (!localFile?.isFile()) {
       await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Telegram could not access the uploaded video. Please send it again.",
       );
       return;
     }
     if (localFile.size > videoLimits.maxTelegramUploadBytes) {
       await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         `This bot accepts Telegram video uploads up to ${videoLimits.maxTelegramUploadSizeLabel}.`,
       );
       return;
     }
     preparation.fileSize = localFile.size;
 
-    await editMessage(
-      message.chat.id,
-      status.message_id,
+    await updateVideoStatus(
+      preparation,
       `Checking video details (${formatBytes(localFile.size)}) before showing compression choices.`,
     ).catch(() => undefined);
     let sourceInfo: VideoInfo;
@@ -700,9 +771,8 @@ async function prepareVideo(
       });
     } catch (error) {
       await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         preparation.cancelled
           ? "Upload preparation cancelled."
           : error instanceof VideoProcessingError
@@ -713,9 +783,8 @@ async function prepareVideo(
     }
     if (preparation.cancelled) {
       await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Upload preparation cancelled.",
       ).catch(() => undefined);
       return;
@@ -729,7 +798,9 @@ async function prepareVideo(
       fileSize: localFile.size,
       fileName: file.file_name ?? "",
       filePath: fetched.file_path,
-      statusMessageId: status.message_id,
+      statusMessageId: preparation.statusMessageId ?? status.message_id,
+      statusMessageIds: preparation.statusMessageIds,
+      statusUpdateQueue: preparation.statusUpdateQueue,
       expiresAt: Date.now() + PENDING_TTL_MS,
       durationSeconds: sourceInfo.durationSeconds,
       sourceWidth: sourceInfo.width,
@@ -744,32 +815,17 @@ async function prepareVideo(
       presetChoices.length === 0
         ? `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. No lower preset is available. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling, or Custom resolution to reduce dimensions.`
         : `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or a lower output resolution. Custom resolution is also available.`;
-    await editMessage(
-      message.chat.id,
-      status.message_id,
+    await updateVideoStatus(
+      pending,
       readyMessage,
       resolutionKeyboard(sourceInfo.width, sourceInfo.height),
-    ).catch(async (error: unknown) => {
-      logger.warn(
-        { code: errorName(error) },
-        "Could not update the uploaded-video status message",
-      );
-      const fallback = await sendMessage(
-        message.chat.id,
-        `Your video is ready · original ${sourceInfo.width}×${sourceInfo.height}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or one of the lower sizes below. If no button appears, send a smaller custom size such as 360p or 640x360.`,
-        resolutionKeyboard(sourceInfo.width, sourceInfo.height),
-        message.message_id,
-      ).catch(() => undefined);
-      if (fallback) pending.statusMessageId = fallback.message_id;
-    });
+    ).catch(() => undefined);
     if (preparation.cancelled) {
       pendingVideos.delete(id);
       await removeOwnedInput(fetched.file_path);
-      await editMessage(
-        message.chat.id,
-        pending.statusMessageId,
-        "Upload preparation cancelled.",
-      ).catch(() => undefined);
+      await updateVideoStatus(pending, "Upload preparation cancelled.").catch(
+        () => undefined,
+      );
     }
   } finally {
     preparingVideos.delete(id);
@@ -797,8 +853,8 @@ async function prepareVideoFromUrl(
   if (userId == null) return;
   const key = makeSessionKey(message.chat.id, userId);
 
-  if (!canPrepareAnotherVideo(message.chat.id)) return;
-  if (!canSubmitVideo(message.chat.id, userId)) return;
+  if (!canPrepareAnotherVideo(message.chat.id, message.message_id)) return;
+  if (!canSubmitVideo(message.chat.id, userId, message.message_id)) return;
 
   const id = randomUUID();
   const inputPath = path.join(JOBS_DIR, `${randomUUID()}.download`);
@@ -808,11 +864,13 @@ async function prepareVideoFromUrl(
     id,
     key,
     chatId: message.chat.id,
+    sourceMessageId: message.message_id,
     source,
     filePath: inputPath,
     startedAt: Date.now(),
     cancelled: false,
     abortController,
+    statusMessageIds: [],
   };
   preparingVideos.set(id, preparation);
   let fileTransferredToPending = false;
@@ -830,7 +888,7 @@ async function prepareVideoFromUrl(
       undefined,
       message.message_id,
     );
-    preparation.statusMessageId = status.message_id;
+    rememberTelegramStatusMessage(preparation, status.message_id);
 
     let lastProgressAt = Date.now();
     let lastProgressPercent = -10;
@@ -858,11 +916,10 @@ async function prepareVideoFromUrl(
         if (percent != null) lastProgressPercent = percent;
         const progressLabel =
           percent == null ? formatBytes(downloadedBytes) : `${percent}%`;
-        void editMessage(
-          message.chat.id,
-          status.message_id,
+        void updateVideoStatus(
+          preparation,
           `${progressActivity}: ${progressLabel} (${formatBytes(downloadedBytes)}). Tap “Cancel waiting” to stop.`,
-        ).catch(() => undefined);
+        );
       }
     };
     const downloadWithYtDlp = (): Promise<number> =>
@@ -926,9 +983,8 @@ async function prepareVideoFromUrl(
 
     if (preparation.cancelled) {
       await unlink(inputPath).catch(() => undefined);
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         zipUrl ? "ZIP download cancelled." : "Video download cancelled.",
       ).catch(() => undefined);
       return;
@@ -960,11 +1016,9 @@ async function prepareVideoFromUrl(
         );
       }
       if (preparation.cancelled) {
-        await editMessage(
-          message.chat.id,
-          status.message_id,
-          "ZIP download cancelled.",
-        ).catch(() => undefined);
+        await updateVideoStatus(preparation, "ZIP download cancelled.").catch(
+          () => undefined,
+        );
         return;
       }
       const archivePath = path.join(
@@ -975,17 +1029,14 @@ async function prepareVideoFromUrl(
       cleanupPath = archivePath;
       preparation.filePath = archivePath;
       preparation.fileSize = localFile.size;
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         `ZIP archive downloaded (${formatBytes(localFile.size)}). Sending it unchanged as a document.`,
       ).catch(() => undefined);
       if (preparation.cancelled) {
-        await editMessage(
-          message.chat.id,
-          status.message_id,
-          "ZIP transfer cancelled.",
-        ).catch(() => undefined);
+        await updateVideoStatus(preparation, "ZIP transfer cancelled.").catch(
+          () => undefined,
+        );
         return;
       }
       await telegramCall(
@@ -1001,17 +1052,15 @@ async function prepareVideoFromUrl(
         LONG_TELEGRAM_FILE_TIMEOUT_MS,
         abortController.signal,
       );
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "ZIP archive sent unchanged. Extract it and send the video back to compress.",
       ).catch(() => undefined);
       return;
     }
     preparation.fileSize = localFile.size;
-    await editMessage(
-      message.chat.id,
-      status.message_id,
+    await updateVideoStatus(
+      preparation,
       `Checking linked video details (${formatBytes(localFile.size)}) before showing compression choices.`,
     ).catch(() => undefined);
     const sourceInfo = await inspectVideoInfo(inputPath, (child) => {
@@ -1019,9 +1068,8 @@ async function prepareVideoFromUrl(
       if (preparation.cancelled && child) child.kill("SIGTERM");
     });
     if (preparation.cancelled) {
-      await editMessage(
-        message.chat.id,
-        status.message_id,
+      await updateVideoStatus(
+        preparation,
         "Video preparation cancelled.",
       ).catch(() => undefined);
       return;
@@ -1041,7 +1089,9 @@ async function prepareVideoFromUrl(
       fileSize: localFile.size,
       fileName,
       filePath: inputPath,
-      statusMessageId: status.message_id,
+      statusMessageId: preparation.statusMessageId ?? status.message_id,
+      statusMessageIds: preparation.statusMessageIds,
+      statusUpdateQueue: preparation.statusUpdateQueue,
       expiresAt: Date.now() + PENDING_TTL_MS,
       durationSeconds: sourceInfo.durationSeconds,
       sourceWidth: sourceInfo.width,
@@ -1056,32 +1106,17 @@ async function prepareVideoFromUrl(
       presetChoices.length === 0
         ? `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. No lower preset is available. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling, or Custom resolution to reduce dimensions.`
         : `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or a lower output resolution. Custom resolution is also available.`;
-    await editMessage(
-      message.chat.id,
-      status.message_id,
+    await updateVideoStatus(
+      pending,
       readyMessage,
       resolutionKeyboard(sourceInfo.width, sourceInfo.height),
-    ).catch(async (error: unknown) => {
-      logger.warn(
-        { code: errorName(error) },
-        "Could not update the linked-video status message",
-      );
-      const fallback = await sendMessage(
-        message.chat.id,
-        `Your linked video is ready · original ${sourceInfo.width}×${sourceInfo.height}. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling or one of the lower sizes below. If no button appears, send a smaller custom size such as 360p or 640x360.`,
-        resolutionKeyboard(sourceInfo.width, sourceInfo.height),
-        message.message_id,
-      ).catch(() => undefined);
-      if (fallback) pending.statusMessageId = fallback.message_id;
-    });
+    ).catch(() => undefined);
     if (preparation.cancelled) {
       pendingVideos.delete(id);
       await removeOwnedInput(inputPath);
-      await editMessage(
-        message.chat.id,
-        pending.statusMessageId,
-        "Video download cancelled.",
-      ).catch(() => undefined);
+      await updateVideoStatus(pending, "Video download cancelled.").catch(
+        () => undefined,
+      );
       return;
     }
     fileTransferredToPending = true;
@@ -1113,15 +1148,7 @@ async function prepareVideoFromUrl(
       userMessage =
         "I couldn’t download that video link. Check it and try again.";
     }
-    if (preparation.statusMessageId != null) {
-      await editMessage(
-        message.chat.id,
-        preparation.statusMessageId,
-        userMessage,
-      ).catch(() => undefined);
-    } else {
-      await sendMessage(message.chat.id, userMessage).catch(() => undefined);
-    }
+    await updateVideoStatus(preparation, userMessage).catch(() => undefined);
     if (!cancelled) {
       logger.warn(
         { code: error instanceof Error ? error.name : "unknown_error" },
@@ -1166,9 +1193,8 @@ function clearExpiredPendingVideos(): void {
     if (nextExpiry == null) {
       pendingVideos.delete(id);
       void removeOwnedInput(pending.filePath);
-      void editMessage(
-        pending.chatId,
-        pending.statusMessageId,
+      void updateVideoStatus(
+        pending,
         "This video selection expired. Send the video again when you are ready.",
       ).catch(() => undefined);
     } else {
@@ -1539,11 +1565,9 @@ async function handleMessage(
         preparation.child?.kill("SIGTERM");
       }
       await removeOwnedInput(queued.pending.filePath);
-      await editMessage(
-        queued.pending.chatId,
-        queued.pending.statusMessageId,
-        "Queued video cancelled.",
-      ).catch(() => undefined);
+      await updateVideoStatus(queued.pending, "Queued video cancelled.").catch(
+        () => undefined,
+      );
       await sendMessage(
         message.chat.id,
         "Your next queued video was cancelled.",
@@ -1560,9 +1584,8 @@ async function handleMessage(
       }
       pendingVideos.delete(pending.id);
       await removeOwnedInput(pending.filePath);
-      await editMessage(
-        pending.chatId,
-        pending.statusMessageId,
+      await updateVideoStatus(
+        pending,
         "Video cancelled. Send another video whenever you are ready.",
       ).catch(() => undefined);
       await sendMessage(message.chat.id, "Your waiting video was cancelled.");
@@ -1573,15 +1596,12 @@ async function handleMessage(
       preparation.cancelled = true;
       preparation.abortController?.abort();
       preparation.child?.kill("SIGTERM");
-      if (preparation.statusMessageId != null) {
-        await editMessage(
-          preparation.chatId,
-          preparation.statusMessageId,
-          preparation.source !== "upload"
-            ? "Cancelling the video download..."
-            : "Cancelling upload preparation. Telegram may take a little while to finish the transfer.",
-        ).catch(() => undefined);
-      }
+      await updateVideoStatus(
+        preparation,
+        preparation.source !== "upload"
+          ? "Cancelling the video download..."
+          : "Cancelling upload preparation. Telegram may take a little while to finish the transfer.",
+      ).catch(() => undefined);
       await sendMessage(
         message.chat.id,
         preparation.source !== "upload"
@@ -1618,9 +1638,12 @@ async function handleMessage(
           { code: errorName(error), updateType: "tiktok_url" },
           "Could not prepare a TikTok link",
         );
-        void sendMessage(message.chat.id, tiktokFailureMessage(error)).catch(
-          () => undefined,
-        );
+        void sendMessage(
+          message.chat.id,
+          tiktokFailureMessage(error),
+          undefined,
+          message.message_id,
+        ).catch(() => undefined);
       },
     );
     return;
@@ -1636,6 +1659,8 @@ async function handleMessage(
       void sendMessage(
         message.chat.id,
         publicVideoFailureMessage(error, getVideoSiteName(videoUrl)),
+        undefined,
+        message.message_id,
       ).catch(() => undefined);
     });
     return;
@@ -1690,6 +1715,8 @@ async function handleMessage(
       void sendMessage(
         message.chat.id,
         "Telegram couldn't retrieve this upload, so it didn't enter the compression queue. It didn't cancel any other video. Please send it again or try a direct video link.",
+        undefined,
+        message.message_id,
       ).catch(() => undefined);
     });
     return;
@@ -1716,7 +1743,7 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
   const key = makeSessionKey(message.chat.id, callback.from.id);
   const pending = [...pendingVideos.values()].find(
     (video) =>
-      video.key === key && video.statusMessageId === message.message_id,
+      video.key === key && video.statusMessageIds.includes(message.message_id),
   );
   const nextExpiry = pending
     ? getNextPendingVideoExpiry(
@@ -1745,9 +1772,8 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
     }
     pendingVideos.delete(pending.id);
     await answerCallback(callback.id, "Video cancelled.");
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
+    await updateVideoStatus(
+      pending,
       "Video cancelled. Send another video whenever you are ready.",
     ).catch(() => undefined);
     await removeOwnedInput(pending.filePath);
@@ -1756,9 +1782,8 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
   if (choice === "custom") {
     pending.awaitingCustomResolution = true;
     await answerCallback(callback.id);
-    await editMessage(
-      pending.chatId,
-      pending.statusMessageId,
+    await updateVideoStatus(
+      pending,
       `Enter a target below ${pending.sourceWidth}×${pending.sourceHeight}, using NNNp or widthxheight format (for example, 960p or 1280x720). The aspect ratio is preserved; upscaling is rejected.`,
       {
         inline_keyboard: [
@@ -1812,14 +1837,14 @@ async function beginCompression(
   if (activeJob) {
     if (!compressionQueue.enqueue({ pending, resolution })) {
       pendingVideos.set(pending.id, pending);
-      await updatePendingStatus(
+      await updateVideoStatus(
         pending,
         "The compression queue is full. Your video is still ready; try again when a queued video finishes.",
         resolutionKeyboard(pending.sourceWidth, pending.sourceHeight),
       ).catch(() => undefined);
       return;
     }
-    await updatePendingStatus(
+    await updateVideoStatus(
       pending,
       `Added to the compression queue at position ${compressionQueue.size + 1}. Your ${resolution.label} video will start after the current job.`,
     ).catch(() => undefined);
@@ -1845,7 +1870,7 @@ async function beginCompression(
     attemptStartedAt: Date.now(),
   };
   activeJob = job;
-  await updatePendingStatus(pending, job.statusText).catch(() => undefined);
+  await updateVideoStatus(pending, job.statusText).catch(() => undefined);
 
   void runCompressionJob(job, pending, resolution);
 }
@@ -1887,7 +1912,7 @@ async function runCompressionJob(
       );
     }
 
-    await updatePendingStatus(pending, job.statusText).catch(() => undefined);
+    await updateVideoStatus(pending, job.statusText).catch(() => undefined);
 
     let lastUpdatePercent = -10;
     let lastMessageAt = Date.now();
@@ -1901,7 +1926,7 @@ async function runCompressionJob(
         job.progressPercent = 0;
         job.etaDeadlineAt = null;
         job.statusText = `Original size ${formatBytes(job.sourceBytes)} · compressing ${resolution.label} for a ${formatDuration(info.durationSeconds)} video. Measuring encoding speed; the estimate appears after 5% progress and at least 1 minute.`;
-        void updatePendingStatus(pending, job.statusText);
+        void updateVideoStatus(pending, job.statusText);
       },
       onProcess: (child) => {
         job.child = child;
@@ -1933,7 +1958,7 @@ async function runCompressionJob(
         ) {
           lastUpdatePercent = job.progressPercent;
           lastMessageAt = now;
-          void updatePendingStatus(pending, job.statusText);
+          void updateVideoStatus(pending, job.statusText);
         }
       },
     });
@@ -1942,7 +1967,7 @@ async function runCompressionJob(
       throw new VideoProcessingError("Compression was cancelled.", "cancelled");
     }
 
-    await updatePendingStatus(
+    await updateVideoStatus(
       pending,
       `Compression finished (${result.width}×${result.height}). Original: ${formatBytes(pending.fileSize)} · compressed: ${formatBytes(result.outputBytes)}.${result.removedSceneSeconds ? ` Removed ${result.removedSceneSeconds.toFixed(1)} seconds of frozen/blank scenes.` : ""} Sending it to Telegram...`,
     );
@@ -1967,9 +1992,7 @@ async function runCompressionJob(
       LONG_TELEGRAM_FILE_TIMEOUT_MS,
     );
 
-    await updatePendingStatus(pending, "Done compressing.").catch(
-      () => undefined,
-    );
+    await finishVideoStatus(pending);
   } catch (error) {
     logger.warn(
       { code: errorName(error), chatId: job.chatId },
@@ -2003,22 +2026,13 @@ async function runCompressionJob(
         resolution.label,
         resolution,
       );
-      try {
-        await updatePendingStatus(pending, message, keyboard);
-      } catch {
-        const fallback = await sendMessage(
-          pending.chatId,
-          message,
-          keyboard,
-        ).catch(() => undefined);
-        if (fallback) pending.statusMessageId = fallback.message_id;
-      }
+      await updateVideoStatus(pending, message, keyboard);
     } else {
       const userMessage =
         error instanceof VideoProcessingError
           ? error.message
           : "The video could not be processed. Please try again.";
-      await updatePendingStatus(
+      await updateVideoStatus(
         pending,
         job.cancelled ? "Compression cancelled." : userMessage,
       ).catch(() => undefined);
@@ -2157,6 +2171,8 @@ async function pollUpdates(): Promise<void> {
             await sendMessage(
               update.message.chat.id,
               "I couldn't handle that request. Please try again.",
+              undefined,
+              update.message.message_id,
             ).catch(() => undefined);
           } else if (update.callback_query) {
             await answerCallback(
