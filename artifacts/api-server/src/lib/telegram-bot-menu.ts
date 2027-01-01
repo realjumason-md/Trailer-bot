@@ -1,5 +1,6 @@
 export const TELEGRAM_BOT_MENU_BUTTONS = {
   help: "ℹ️ Help",
+  results: "📼 My results",
   status: "📊 Status",
   cancelWaiting: "🗑 Cancel waiting",
   stopActive: "⏹ Stop active",
@@ -10,6 +11,7 @@ export const TELEGRAM_BOT_MENU_BUTTONS = {
 
 const BUTTON_COMMANDS = new Map<string, string>([
   [TELEGRAM_BOT_MENU_BUTTONS.help, "/help"],
+  [TELEGRAM_BOT_MENU_BUTTONS.results, "/results"],
   [TELEGRAM_BOT_MENU_BUTTONS.status, "/status"],
   [TELEGRAM_BOT_MENU_BUTTONS.cancelWaiting, "/cancel waiting"],
   [TELEGRAM_BOT_MENU_BUTTONS.stopActive, "/cancel active"],
@@ -30,6 +32,7 @@ export function telegramBotMenuKeyboard(
     keyboard: [
       [
         { text: TELEGRAM_BOT_MENU_BUTTONS.help },
+        { text: TELEGRAM_BOT_MENU_BUTTONS.results },
         { text: TELEGRAM_BOT_MENU_BUTTONS.status },
       ],
       [

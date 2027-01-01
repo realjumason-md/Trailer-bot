@@ -44,11 +44,10 @@ import {
 } from "./telegram-format";
 import { parseLocalBotApiPort } from "./server-port";
 import {
-  RedisBotService,
+  LocalBotStateStore,
   SAVED_VIDEO_RESULT_TTL_MS,
   type SavedVideoResult,
-} from "./redis-bot-service";
-import { setRedisReady, setRedisRequired } from "./readiness";
+} from "./local-bot-state-store";
 import {
   finishTelegramStatus,
   queueTelegramStatusUpdate,
@@ -371,12 +370,12 @@ const pendingInboxReplies = new Map<
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const LONG_TELEGRAM_FILE_TIMEOUT_MS = 12 * 60 * 60 * 1_000;
 const JOB_ARTIFACT_CLEANUP_INTERVAL_MS = 30 * 60 * 1_000;
-const REDIS_HEARTBEAT_INTERVAL_MS = 30_000;
+const BOT_STATE_HEARTBEAT_INTERVAL_MS = 30_000;
 let botToken = "";
 let workerLeaseOwner = "";
 let localApiPort = 18_081;
 let stopping = false;
-let redisBotService: RedisBotService | null = null;
+let botStateStore: LocalBotStateStore | null = null;
 let localApiProcess: ChildProcess | null = null;
 let activeJob: ActiveJob | null = null;
 let activeJobTask: Promise<void> | null = null;
@@ -392,8 +391,7 @@ const preparingVideos = new Map<string, PreparingVideo>();
 const compressionQueue = new FifoQueue<QueueEntry>(MAX_WAITING_COMPRESSIONS);
 let recoveredActiveJob: QueueEntry | null = null;
 let jobArtifactCleanupTimer: NodeJS.Timeout | null = null;
-let redisHeartbeatTimer: NodeJS.Timeout | null = null;
-let workerLeaseTimer: NodeJS.Timeout | null = null;
+let botStateHeartbeatTimer: NodeJS.Timeout | null = null;
 
 function wait(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -414,25 +412,25 @@ function errorName(error: unknown): string {
   return "unknown_error";
 }
 
-function reportMonitoringFailure(error: unknown, action: string): void {
+function reportStateStoreFailure(error: unknown, action: string): void {
   logger.warn(
     { code: errorName(error) },
-    `Could not write Redis monitoring data during ${action}`,
+    `Could not persist bot state during ${action}`,
   );
 }
 
 function recordMonitoringError(error: unknown, source: string): void {
-  if (!redisBotService) return;
-  void redisBotService
+  if (!botStateStore) return;
+  void botStateStore
     .recordError(errorName(error), source)
     .catch((monitoringError: unknown) => {
-      reportMonitoringFailure(monitoringError, "error recording");
+      reportStateStoreFailure(monitoringError, "error recording");
     });
 }
 
-function updateRedisJobState(): void {
-  if (!redisBotService) return;
-  void redisBotService
+function updateBotJobState(): void {
+  if (!botStateStore) return;
+  void botStateStore
     .setJobState(
       compressionQueue.size,
       activeJob?.videoId ?? "",
@@ -441,7 +439,7 @@ function updateRedisJobState(): void {
       pendingVideos.size,
     )
     .catch((error: unknown) => {
-      reportMonitoringFailure(error, "job-state update");
+      reportStateStoreFailure(error, "job-state update");
     });
 }
 
@@ -493,7 +491,7 @@ async function saveDurableVideoJob(
   state: DurableVideoJob["state"],
   resolution?: VideoResolution,
 ): Promise<void> {
-  await getRedisBotService().saveDurableVideoJob(
+  await getBotStateStore().saveDurableVideoJob(
     durableVideoJob(pending, state, resolution),
   );
 }
@@ -518,11 +516,11 @@ function urlFingerprint(value: string): string {
   return fingerprintVideoSource(`url:${normalized.toString()}`);
 }
 
-function getRedisBotService(): RedisBotService {
-  if (!redisBotService) {
-    throw new Error("Redis is not connected for the Telegram bot.");
+function getBotStateStore(): LocalBotStateStore {
+  if (!botStateStore) {
+    throw new Error("Local bot state is not initialized.");
   }
-  return redisBotService;
+  return botStateStore;
 }
 
 function releaseDuplicateReservation(
@@ -530,13 +528,13 @@ function releaseDuplicateReservation(
   userId: number,
   fingerprint: string | undefined,
 ): void {
-  if (!fingerprint || !redisBotService) return;
-  void redisBotService
+  if (!fingerprint || !botStateStore) return;
+  void botStateStore
     .releaseDuplicate(chatId, userId, fingerprint)
     .catch((error: unknown) => {
       logger.warn(
         { code: errorName(error) },
-        "Could not release the duplicate-video reservation",
+        "Could not release the local duplicate-video reservation",
       );
     });
 }
@@ -569,14 +567,14 @@ async function tryReserveVideoSubmission(
   replyToMessageId: number,
   sourceFingerprint?: string,
 ): Promise<boolean> {
-  const service = getRedisBotService();
+  const service = getBotStateStore();
   if (sourceFingerprint) {
     const savedResult = (await service.listVideoResults(chatId, userId)).find(
       (result) => result.sourceFingerprint === sourceFingerprint,
     );
     if (savedResult) {
       void service.recordDuplicate().catch((error: unknown) => {
-        reportMonitoringFailure(error, "duplicate counter");
+        reportStateStoreFailure(error, "duplicate counter");
       });
       await resendDuplicateResult(chatId, savedResult, replyToMessageId);
       return false;
@@ -588,7 +586,7 @@ async function tryReserveVideoSubmission(
     );
     if (!reservation.reserved) {
       void service.recordDuplicate().catch((error: unknown) => {
-        reportMonitoringFailure(error, "duplicate counter");
+        reportStateStoreFailure(error, "duplicate counter");
       });
       const duplicate = reservation.entry;
       const savedResult =
@@ -696,6 +694,11 @@ async function sendSavedVideoResult(
     video: result.fileId,
     caption: `Previously compressed · ${result.fileName}`,
     supports_streaming: true,
+    reply_markup: {
+      inline_keyboard: [
+        [{ text: "↻ Resend this video", callback_data: `resend:${result.id}` }],
+      ],
+    },
     ...(replyToMessageId === undefined
       ? {}
       : {
@@ -703,6 +706,19 @@ async function sendSavedVideoResult(
           allow_sending_without_reply: true,
         }),
   });
+}
+
+function savedResultsKeyboard(
+  results: SavedVideoResult[],
+): Record<string, unknown> {
+  return {
+    inline_keyboard: results.map((result, index) => [
+      {
+        text: `↻ Resend ${index + 1} · ${result.fileName.slice(0, 32)}`,
+        callback_data: `resend:${result.id}`,
+      },
+    ]),
+  };
 }
 
 async function editMessage(
@@ -792,14 +808,14 @@ function updateVideoStatus(
       const durableJobId = status.durableJobId;
       const statusMessageId = status.statusMessageId;
       if (durableJobId && statusMessageId != null) {
-        await getRedisBotService()
+        await getBotStateStore()
           .markDurableJobStatusFallbackSent(
             durableJobId,
             statusMessageId,
             status.statusMessageIds,
           )
           .catch((error: unknown) =>
-            reportMonitoringFailure(error, "status fallback persistence"),
+            reportStateStoreFailure(error, "status fallback persistence"),
           );
       }
     }
@@ -809,11 +825,23 @@ function updateVideoStatus(
 
 function finishVideoStatus(
   status: TelegramStatusMessageState,
+  savedResultId?: string,
 ): Promise<boolean> {
   return finishTelegramStatus(
     status,
     "Done compressing.",
-    { inline_keyboard: [] },
+    savedResultId
+      ? {
+          inline_keyboard: [
+            [
+              {
+                text: "↻ Resend compressed video",
+                callback_data: `resend:${savedResultId}`,
+              },
+            ],
+          ],
+        }
+      : { inline_keyboard: [] },
     telegramStatusHandlers(status),
     deleteTelegramMessage,
     (messageId, error) => {
@@ -1023,7 +1051,7 @@ function isWithinDirectory(filePath: string, directory: string): boolean {
 }
 
 async function restoreDurableVideoJobs(): Promise<void> {
-  const service = getRedisBotService();
+  const service = getBotStateStore();
   const jobs = await service.listDurableVideoJobs();
   const restored: QueueEntry[] = [];
   const retainedReservations = new Set<string>();
@@ -1106,7 +1134,7 @@ async function restoreDurableVideoJobs(): Promise<void> {
     }
   }
   await service.clearInProgressDuplicates(retainedReservations);
-  updateRedisJobState();
+  updateBotJobState();
 }
 
 async function resumeRestoredVideoJobs(): Promise<void> {
@@ -1133,7 +1161,7 @@ async function canSubmitVideo(
   userId: number,
   replyToMessageId?: number,
 ): Promise<boolean> {
-  const result = await getRedisBotService().recordVideoSubmission(userId);
+  const result = await getBotStateStore().recordVideoSubmission(userId);
   if (result.allowed) return true;
 
   const retryMinutes = Math.max(1, Math.ceil(result.retryAfterMs / 60_000));
@@ -1188,7 +1216,7 @@ async function prepareVideo(
   }
   if (!submissionReserved) return;
   if (stopping) {
-    await getRedisBotService().releaseDuplicate(
+    await getBotStateStore().releaseDuplicate(
       message.chat.id,
       userId,
       sourceFingerprint,
@@ -1212,7 +1240,7 @@ async function prepareVideo(
     statusMessageIds: [],
   };
   preparingVideos.set(id, preparation);
-  updateRedisJobState();
+  updateBotJobState();
   try {
     const reportedSize =
       file.file_size == null ? "" : ` (${formatBytes(file.file_size)})`;
@@ -1377,7 +1405,7 @@ async function prepareVideo(
       throw error;
     }
     pendingVideos.set(id, pending);
-    updateRedisJobState();
+    updateBotJobState();
     const readyMessage =
       presetChoices.length === 0
         ? `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. No lower preset is available. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling, or Custom resolution to reduce dimensions.`
@@ -1389,8 +1417,8 @@ async function prepareVideo(
     ).catch(() => undefined);
     if (preparation.cancelled) {
       pendingVideos.delete(id);
-      await getRedisBotService().removeDurableVideoJob(id);
-      updateRedisJobState();
+      await getBotStateStore().removeDurableVideoJob(id);
+      updateBotJobState();
       await removeOwnedInput(fetched.file_path);
       await updateVideoStatus(pending, "Upload preparation cancelled.").catch(
         () => undefined,
@@ -1398,7 +1426,7 @@ async function prepareVideo(
     }
   } finally {
     preparingVideos.delete(id);
-    updateRedisJobState();
+    updateBotJobState();
     if (!pendingVideos.has(id)) {
       releaseDuplicateReservation(
         message.chat.id,
@@ -1446,7 +1474,7 @@ async function prepareVideoFromUrl(
   }
   if (!submissionReserved) return;
   if (stopping) {
-    await getRedisBotService().releaseDuplicate(
+    await getBotStateStore().releaseDuplicate(
       message.chat.id,
       userId,
       sourceFingerprint,
@@ -1473,7 +1501,7 @@ async function prepareVideoFromUrl(
     statusMessageIds: [],
   };
   preparingVideos.set(id, preparation);
-  updateRedisJobState();
+  updateBotJobState();
   let fileTransferredToPending = false;
   let archiveDetected = false;
   const siteName = source === "tiktok" ? "TikTok" : getVideoSiteName(url);
@@ -1713,7 +1741,7 @@ async function prepareVideoFromUrl(
       throw error;
     }
     pendingVideos.set(id, pending);
-    updateRedisJobState();
+    updateBotJobState();
     const readyMessage =
       presetChoices.length === 0
         ? `Video ready · original ${sourceInfo.width}×${sourceInfo.height} · ${formatBytes(localFile.size)}. No lower preset is available. Choose Original ${sourceInfo.width}×${sourceInfo.height} to compress without downscaling, or Custom resolution to reduce dimensions.`
@@ -1725,8 +1753,8 @@ async function prepareVideoFromUrl(
     ).catch(() => undefined);
     if (preparation.cancelled) {
       pendingVideos.delete(id);
-      await getRedisBotService().removeDurableVideoJob(id);
-      updateRedisJobState();
+      await getBotStateStore().removeDurableVideoJob(id);
+      updateBotJobState();
       await removeOwnedInput(inputPath);
       await updateVideoStatus(pending, "Video download cancelled.").catch(
         () => undefined,
@@ -1772,7 +1800,7 @@ async function prepareVideoFromUrl(
     }
   } finally {
     preparingVideos.delete(id);
-    updateRedisJobState();
+    updateBotJobState();
     if (!fileTransferredToPending) {
       await unlink(cleanupPath).catch(() => undefined);
     }
@@ -1814,9 +1842,9 @@ async function clearExpiredPendingVideos(): Promise<void> {
       compressionBusy,
     );
     if (nextExpiry == null) {
-      await getRedisBotService().removeDurableVideoJob(id);
+      await getBotStateStore().removeDurableVideoJob(id);
       pendingVideos.delete(id);
-      updateRedisJobState();
+      updateBotJobState();
       releaseDuplicateReservation(
         pending.chatId,
         pending.userId,
@@ -2123,7 +2151,7 @@ async function handleMessage(
           : "yt-dlp cookies: not configured; public downloads only.";
     await sendMessage(
       message.chat.id,
-      `${buildRailwayDeploymentChecklist(process.env)}\n\n${cookiesStatusMessage}\n\n${await getRedisBotService().getMonitoringReport()}`,
+      `${buildRailwayDeploymentChecklist(process.env)}\n\n${cookiesStatusMessage}\n\n${await getBotStateStore().getMonitoringReport()}`,
     );
     return;
   }
@@ -2136,7 +2164,7 @@ async function handleMessage(
       );
       return;
     }
-    const results = await getRedisBotService().listVideoResults(
+    const results = await getBotStateStore().listVideoResults(
       message.chat.id,
       userId,
     );
@@ -2153,7 +2181,8 @@ async function handleMessage(
     );
     await sendMessage(
       message.chat.id,
-      `Your recent compressed videos (kept up to 7 days, maximum 10):\n${lines.join("\n")}\n\nUse /resend <number> to send one again.`,
+      `Your recent compressed videos (kept up to 7 days, maximum 10):\n${lines.join("\n")}\n\nTap a button to resend a video, or use /resend <number>.`,
+      savedResultsKeyboard(results),
     );
     return;
   }
@@ -2170,7 +2199,7 @@ async function handleMessage(
       return;
     }
     const index = Number(resendMatch[1]);
-    const results = await getRedisBotService().listVideoResults(
+    const results = await getBotStateStore().listVideoResults(
       message.chat.id,
       userId,
     );
@@ -2254,8 +2283,8 @@ async function handleMessage(
       ? compressionQueue.removeFirst((entry) => entry.pending.key === key)
       : undefined;
     if (queued) {
-      await getRedisBotService().removeDurableVideoJob(queued.pending.id);
-      updateRedisJobState();
+      await getBotStateStore().removeDurableVideoJob(queued.pending.id);
+      updateBotJobState();
       const preparation = preparingVideos.get(queued.pending.id);
       if (preparation) {
         preparation.cancelled = true;
@@ -2279,7 +2308,7 @@ async function handleMessage(
     }
     const pending = key ? pendingForSession(key)[0] : undefined;
     if (pending) {
-      await getRedisBotService().removeDurableVideoJob(pending.id);
+      await getBotStateStore().removeDurableVideoJob(pending.id);
       const pendingPreparation = preparingVideos.get(pending.id);
       if (pendingPreparation) {
         pendingPreparation.cancelled = true;
@@ -2287,7 +2316,7 @@ async function handleMessage(
         pendingPreparation.child?.kill("SIGTERM");
       }
       pendingVideos.delete(pending.id);
-      updateRedisJobState();
+      updateBotJobState();
       releaseDuplicateReservation(
         pending.chatId,
         pending.userId,
@@ -2420,6 +2449,33 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
     await handleInboxCallback(callback);
     return;
   }
+  const resendMatch = /^resend:([A-Za-z0-9_-]{1,80})$/u.exec(callback.data);
+  if (resendMatch) {
+    const result = await getBotStateStore()
+      .listVideoResults(message.chat.id, callback.from.id)
+      .then((results) => results.find((entry) => entry.id === resendMatch[1]));
+    if (!result) {
+      await answerCallback(
+        callback.id,
+        "That saved video is no longer available.",
+      );
+      return;
+    }
+    await answerCallback(callback.id, "Sending your saved video.");
+    try {
+      await sendSavedVideoResult(message.chat.id, result);
+    } catch (error) {
+      logger.warn(
+        { code: errorName(error), chatId: message.chat.id },
+        "Could not resend a saved video from its button",
+      );
+      await sendMessage(
+        message.chat.id,
+        "Telegram could not resend that saved video. Try another result from /results.",
+      );
+    }
+    return;
+  }
   const key = makeSessionKey(message.chat.id, callback.from.id);
   const pending = [...pendingVideos.values()].find(
     (video) =>
@@ -2435,9 +2491,9 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
     : null;
   if (!pending || nextExpiry == null) {
     if (pending) {
-      await getRedisBotService().removeDurableVideoJob(pending.id);
+      await getBotStateStore().removeDurableVideoJob(pending.id);
       pendingVideos.delete(pending.id);
-      updateRedisJobState();
+      updateBotJobState();
       await removeOwnedInput(pending.filePath);
     }
     await answerCallback(callback.id, "This video selection expired.");
@@ -2447,14 +2503,14 @@ async function handleCallback(callback: TelegramCallbackQuery): Promise<void> {
 
   const choice = callback.data.replace("resolution:", "");
   if (choice === "cancel") {
-    await getRedisBotService().removeDurableVideoJob(pending.id);
+    await getBotStateStore().removeDurableVideoJob(pending.id);
     const preparation = preparingVideos.get(pending.id);
     if (preparation) {
       preparation.cancelled = true;
       preparation.abortController?.abort();
     }
     pendingVideos.delete(pending.id);
-    updateRedisJobState();
+    updateBotJobState();
     releaseDuplicateReservation(
       pending.chatId,
       pending.userId,
@@ -2539,7 +2595,7 @@ async function beginCompression(
       throw error;
     }
     pendingVideos.delete(pending.id);
-    updateRedisJobState();
+    updateBotJobState();
     await updateVideoStatus(
       pending,
       `Added to the compression queue at position ${compressionQueue.size + 1}. Your ${resolution.label} video will start after the current job.`,
@@ -2559,7 +2615,7 @@ async function beginCompression(
     return;
   }
   pendingVideos.delete(pending.id);
-  updateRedisJobState();
+  updateBotJobState();
   const job: ActiveJob = {
     videoId: pending.id,
     key: pending.key,
@@ -2581,7 +2637,7 @@ async function beginCompression(
   };
   activeJob = job;
   compressionStartInProgress = false;
-  updateRedisJobState();
+  updateBotJobState();
   await updateVideoStatus(pending, job.statusText).catch(() => undefined);
 
   const task = runCompressionJob(job, pending, resolution);
@@ -2604,12 +2660,12 @@ function startNextQueuedCompression(): void {
   if (!next) return;
   const task = beginCompression(next.pending, next.resolution)
     .catch((error: unknown) => {
-      reportMonitoringFailure(error, "queued job start");
+      reportStateStoreFailure(error, "queued job start");
       if (!stopping && compressionQueue.enqueue(next)) {
-        updateRedisJobState();
+        updateBotJobState();
         const retryTimer = setTimeout(
           startNextQueuedCompression,
-          REDIS_HEARTBEAT_INTERVAL_MS,
+          BOT_STATE_HEARTBEAT_INTERVAL_MS,
         );
         retryTimer.unref();
       }
@@ -2666,7 +2722,7 @@ async function runCompressionJob(
         job.progressPercent = 0;
         job.etaDeadlineAt = null;
         job.statusText = `Original size ${formatBytes(job.sourceBytes)} · compressing ${resolution.label} for a ${formatDuration(info.durationSeconds)} video. Measuring encoding speed; the estimate appears after 5% progress and at least 1 minute.`;
-        updateRedisJobState();
+        updateBotJobState();
         void updateVideoStatus(pending, job.statusText);
       },
       onProcess: (child) => {
@@ -2699,7 +2755,7 @@ async function runCompressionJob(
         ) {
           lastUpdatePercent = job.progressPercent;
           lastMessageAt = now;
-          updateRedisJobState();
+          updateBotJobState();
           void updateVideoStatus(pending, job.statusText);
         }
       },
@@ -2737,9 +2793,10 @@ async function runCompressionJob(
 
     const resultFingerprint =
       pending.sourceFingerprint ?? fingerprintVideoSource(pending.id);
+    let savedResultId: string | undefined;
     if (sentMessage.video?.file_id) {
       try {
-        const savedResult = await getRedisBotService().saveVideoResult({
+        const savedResult = await getBotStateStore().saveVideoResult({
           chatId: pending.chatId,
           userId: pending.userId,
           fileId: sentMessage.video.file_id,
@@ -2748,7 +2805,8 @@ async function runCompressionJob(
           sourceFingerprint: resultFingerprint,
           createdAt: Date.now(),
         });
-        await getRedisBotService().completeDuplicate(savedResult);
+        savedResultId = savedResult.id;
+        await getBotStateStore().completeDuplicate(savedResult);
       } catch (error) {
         logger.error(
           { code: errorName(error), chatId: pending.chatId },
@@ -2780,7 +2838,7 @@ async function runCompressionJob(
       ).catch(() => undefined);
     }
 
-    await finishVideoStatus(pending);
+    await finishVideoStatus(pending, savedResultId);
     jobOutcome = "completed";
   } catch (error) {
     recordMonitoringError(error, "compression");
@@ -2800,7 +2858,7 @@ async function runCompressionJob(
       pending.expiresAt = Date.now() + PENDING_TTL_MS;
       await saveDurableVideoJob(pending, "ready");
       pendingVideos.set(pending.id, pending);
-      updateRedisJobState();
+      updateBotJobState();
       retainInputForRetry = true;
 
       const sourceNote = pending.sourceUrl
@@ -2844,23 +2902,23 @@ async function runCompressionJob(
       );
       if (inputPath && !retainInputForRetry) await removeOwnedInput(inputPath);
       if (!retainInputForRetry) {
-        await getRedisBotService()
+        await getBotStateStore()
           .removeDurableVideoJob(pending.id)
           .catch((error: unknown) =>
-            reportMonitoringFailure(error, "durable job removal"),
+            reportStateStoreFailure(error, "durable job removal"),
           );
       }
     }
     if (activeJob === job) {
       activeJob = null;
-      if (redisBotService && !stopping) {
-        await redisBotService
+      if (botStateStore && !stopping) {
+        await botStateStore
           .recordJobFinished(jobOutcome)
           .catch((error: unknown) => {
-            reportMonitoringFailure(error, "job completion");
+            reportStateStoreFailure(error, "job completion");
           });
       }
-      updateRedisJobState();
+      updateBotJobState();
       if (!stopping) startNextQueuedCompression();
     }
   }
@@ -2880,12 +2938,12 @@ export async function handleTelegramWebhookUpdate(
   if (!isTelegramUpdate(value)) {
     throw new InvalidTelegramWebhookUpdateError();
   }
-  if (!getTelegramWebhookConfig() || !redisBotService || stopping) {
+  if (!getTelegramWebhookConfig() || !botStateStore || stopping) {
     throw new Error("Telegram webhook processing is not enabled.");
   }
 
   const task = webhookProcessingQueue.then(async () => {
-    const service = getRedisBotService();
+    const service = getBotStateStore();
     if (await service.isUpdateProcessed(value.update_id)) return;
     const updateType = value.message?.video
       ? "video"
@@ -2975,7 +3033,7 @@ async function waitForLocalApi(
 }
 
 async function pollUpdates(signal: AbortSignal): Promise<void> {
-  let offset = await getRedisBotService().getPollingOffset();
+  let offset = await getBotStateStore().getPollingOffset();
   while (!stopping) {
     try {
       const updates = await telegramCall<TelegramUpdate[]>(
@@ -3006,16 +3064,16 @@ async function pollUpdates(signal: AbortSignal): Promise<void> {
           "Telegram update received",
         );
         try {
-          if (await getRedisBotService().isUpdateProcessed(update.update_id)) {
+          if (await getBotStateStore().isUpdateProcessed(update.update_id)) {
             offset = Math.max(offset, update.update_id + 1);
-            await getRedisBotService().setPollingOffset(offset);
+            await getBotStateStore().setPollingOffset(offset);
             continue;
           }
-          await getRedisBotService().recordUpdate(updateType);
+          await getBotStateStore().recordUpdate(updateType);
           await handleUpdate(update);
-          await getRedisBotService().markUpdateProcessed(update.update_id);
+          await getBotStateStore().markUpdateProcessed(update.update_id);
           offset = Math.max(offset, update.update_id + 1);
-          await getRedisBotService().setPollingOffset(offset);
+          await getBotStateStore().setPollingOffset(offset);
         } catch (error) {
           recordMonitoringError(error, "update-handler");
           logger.warn(
@@ -3060,56 +3118,39 @@ export async function startTelegramVideoBot(
   const token = process.env["TELEGRAM_BOT_TOKEN"];
   const apiId = process.env["TELEGRAM_API_ID"];
   const apiHash = process.env["TELEGRAM_API_HASH"];
-  const redisUrl = process.env["REDIS_URL"]?.trim();
   const webhookConfig = getTelegramWebhookConfig();
   if (!token || !apiId || !apiHash) {
     throw new Error(
       "TELEGRAM_BOT_TOKEN, TELEGRAM_API_ID, and TELEGRAM_API_HASH are required.",
     );
   }
-  if (!redisUrl) {
-    throw new Error(
-      "REDIS_URL is required when Telegram bot updates are enabled.",
-    );
-  }
-
   localApiPort = parseLocalBotApiPort(process.env["TELEGRAM_LOCAL_API_PORT"]);
   botToken = token;
   stopping = false;
   stoppingTask = null;
-  setRedisRequired(true);
-  redisBotService = new RedisBotService(redisUrl, token);
+  botStateStore = new LocalBotStateStore(BOT_DATA_DIR);
   workerLeaseOwner = randomUUID();
-  try {
-    await redisBotService.connect();
-    if (!(await redisBotService.acquireWorkerLease(workerLeaseOwner))) {
-      throw new Error(
-        "Another instance is already polling this Telegram bot token.",
-      );
-    }
-    await redisBotService.startMonitoring();
-  } catch (error) {
-    setRedisRequired(false);
-    setRedisReady(false);
-    if (workerLeaseOwner) {
-      await redisBotService
-        .releaseWorkerLease(workerLeaseOwner)
-        .catch(() => undefined);
-      workerLeaseOwner = "";
-    }
-    await redisBotService.disconnect().catch(() => undefined);
-    redisBotService = null;
-    throw error;
-  }
   try {
     await Promise.all([
       mkdir(BOT_API_DATA_DIR, { recursive: true }),
       mkdir(BOT_API_TEMP_DIR, { recursive: true }),
       mkdir(JOBS_DIR, { recursive: true }),
     ]);
+    await botStateStore.initialize();
+    if (!(await botStateStore.acquireWorkerLease(workerLeaseOwner))) {
+      throw new Error(
+        "Another instance is already polling this Telegram bot token.",
+      );
+    }
+    await botStateStore.startMonitoring();
   } catch (error) {
-    recordMonitoringError(error, "startup");
-    await stopTelegramVideoBot();
+    if (workerLeaseOwner) {
+      await botStateStore
+        .releaseWorkerLease(workerLeaseOwner)
+        .catch(() => undefined);
+      workerLeaseOwner = "";
+    }
+    botStateStore = null;
     throw error;
   }
   await telegramInbox.load().catch((error: unknown) => {
@@ -3149,35 +3190,33 @@ export async function startTelegramVideoBot(
       short_description: "Compress videos to your chosen resolution.",
     });
     await resumeRestoredVideoJobs();
-    await getRedisBotService().setHealth("healthy");
-    redisHeartbeatTimer = setInterval(() => {
-      if (!redisBotService) return;
-      void redisBotService.touchHeartbeat().catch((error: unknown) => {
-        reportMonitoringFailure(error, "heartbeat");
-      });
-    }, REDIS_HEARTBEAT_INTERVAL_MS);
-    redisHeartbeatTimer.unref();
-    workerLeaseTimer = setInterval(() => {
-      const service = redisBotService;
+    await getBotStateStore().setHealth("healthy");
+    botStateHeartbeatTimer = setInterval(() => {
+      if (!botStateStore) return;
+      const store = botStateStore;
       const ownerId = workerLeaseOwner;
-      if (!service || !ownerId) return;
-      void service
-        .renewWorkerLease(ownerId)
-        .then((renewed) => {
+      void Promise.all([
+        store.touchHeartbeat(),
+        store.renewWorkerLease(ownerId),
+      ])
+        .then(([, renewed]) => {
           if (renewed) return;
           onLocalApiFailure({
             type: "error",
-            error: new Error("The Telegram worker lease was lost."),
+            error: new Error("The local Telegram worker lock was lost."),
           });
         })
-        .catch(() => {
+        .catch((error: unknown) => {
+          reportStateStoreFailure(error, "heartbeat or worker-lock renewal");
           onLocalApiFailure({
             type: "error",
-            error: new Error("The Telegram worker lease could not be renewed."),
+            error: new Error(
+              "The local Telegram worker lock could not be renewed.",
+            ),
           });
         });
-    }, REDIS_HEARTBEAT_INTERVAL_MS);
-    workerLeaseTimer.unref();
+    }, BOT_STATE_HEARTBEAT_INTERVAL_MS);
+    botStateHeartbeatTimer.unref();
 
     logger.info(
       {
@@ -3244,13 +3283,9 @@ export function stopTelegramVideoBot(): Promise<void> {
     clearInterval(jobArtifactCleanupTimer);
     jobArtifactCleanupTimer = null;
   }
-  if (redisHeartbeatTimer) {
-    clearInterval(redisHeartbeatTimer);
-    redisHeartbeatTimer = null;
-  }
-  if (workerLeaseTimer) {
-    clearInterval(workerLeaseTimer);
-    workerLeaseTimer = null;
+  if (botStateHeartbeatTimer) {
+    clearInterval(botStateHeartbeatTimer);
+    botStateHeartbeatTimer = null;
   }
   pollingAbortController?.abort();
   if (activeJob) {
@@ -3266,10 +3301,10 @@ export function stopTelegramVideoBot(): Promise<void> {
   pendingVideos.clear();
   compressionQueue.clear();
   recoveredActiveJob = null;
-  updateRedisJobState();
+  updateBotJobState();
   const apiProcess = localApiProcess;
   apiProcess?.kill("SIGTERM");
-  const service = redisBotService;
+  const service = botStateStore;
   const webhookTask = webhookProcessingQueue;
   const apiCloseTask = apiProcess
     ? new Promise<void>((resolve) => {
@@ -3308,24 +3343,21 @@ export function stopTelegramVideoBot(): Promise<void> {
 
     if (service) {
       await service.setHealth("stopping").catch((error: unknown) => {
-        reportMonitoringFailure(error, "shutdown");
+        reportStateStoreFailure(error, "shutdown");
       });
       if (workStopped && workerLeaseOwner) {
         await service
           .releaseWorkerLease(workerLeaseOwner)
           .catch((error: unknown) =>
-            reportMonitoringFailure(error, "worker lease release"),
+            reportStateStoreFailure(error, "worker lease release"),
           );
       } else if (workerLeaseOwner) {
         logger.warn(
-          "Bot shutdown did not confirm all workers stopped; the Redis lease will expire before another instance can start",
+          "Bot shutdown did not confirm all workers stopped; the local worker lock remains until this process exits",
         );
       }
-      await service.disconnect().catch((error: unknown) => {
-        reportMonitoringFailure(error, "Redis disconnect");
-      });
     }
-    redisBotService = null;
+    botStateStore = null;
     workerLeaseOwner = "";
     pollingAbortController = null;
     pollingTask = null;
@@ -3333,7 +3365,6 @@ export function stopTelegramVideoBot(): Promise<void> {
     compressionStartInProgress = false;
     localApiProcess = null;
     botToken = "";
-    setRedisRequired(false);
   })();
   return stoppingTask;
 }

@@ -9,6 +9,10 @@ import {
 test("maps the reply-keyboard buttons to their existing command handlers", () => {
   assert.equal(telegramBotMenuCommand(TELEGRAM_BOT_MENU_BUTTONS.help), "/help");
   assert.equal(
+    telegramBotMenuCommand(TELEGRAM_BOT_MENU_BUTTONS.results),
+    "/results",
+  );
+  assert.equal(
     telegramBotMenuCommand(TELEGRAM_BOT_MENU_BUTTONS.status),
     "/status",
   );
@@ -51,8 +55,5 @@ test("shows the inbox button only in the owner menu", () => {
       (text) => text !== TELEGRAM_BOT_MENU_BUTTONS.openInbox,
     ),
   );
-  assert.deepEqual(
-    ownerButtonTexts,
-    Object.values(TELEGRAM_BOT_MENU_BUTTONS),
-  );
+  assert.deepEqual(ownerButtonTexts, Object.values(TELEGRAM_BOT_MENU_BUTTONS));
 });
