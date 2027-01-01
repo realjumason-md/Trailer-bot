@@ -103,9 +103,11 @@ async function withFakeMediaTools(options, run) {
 }
 
 test("keeps scene detection out of the default compression path", async () => {
-  await withFakeMediaTools({}, async ({ result, calls }) => {
+  await withFakeMediaTools({}, async ({ result, calls, args }) => {
     assert.equal(result.removedSceneSeconds, undefined);
     assert.equal(calls, "compress\n");
+    assert.match(args, /-preset\nfast\n/u);
+    assert.match(args, /-threads\n2\n/u);
   });
 });
 

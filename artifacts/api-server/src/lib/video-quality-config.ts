@@ -1,5 +1,5 @@
-export const DEFAULT_COMPRESSION_CRF_LEVELS = [28, 32, 36] as const;
-export const DEFAULT_VIDEO_ENCODING_PRESET = "veryfast" as const;
+export const DEFAULT_COMPRESSION_CRF_LEVELS = [27, 31, 35, 38] as const;
+export const DEFAULT_VIDEO_ENCODING_PRESET = "fast" as const;
 const MIN_CRF = 18;
 const MAX_CRF = 40;
 const MAX_CRF_LEVELS = 8;

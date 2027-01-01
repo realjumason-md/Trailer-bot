@@ -369,6 +369,8 @@ const pendingInboxReplies = new Map<
 >();
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const LONG_TELEGRAM_FILE_TIMEOUT_MS = 12 * 60 * 60 * 1_000;
+const TELEGRAM_FILE_LOOKUP_TIMEOUT_MS = 25_000;
+const VIDEO_PREPARATION_PROBE_TIMEOUT_MS = 75_000;
 const JOB_ARTIFACT_CLEANUP_INTERVAL_MS = 30 * 60 * 1_000;
 const BOT_STATE_HEARTBEAT_INTERVAL_MS = 30_000;
 let botToken = "";
@@ -1263,7 +1265,7 @@ async function prepareVideo(
           telegramCall<{ file_path?: string }>(
             "getFile",
             { file_id: file.file_id },
-            LONG_TELEGRAM_FILE_TIMEOUT_MS,
+            TELEGRAM_FILE_LOOKUP_TIMEOUT_MS,
           ),
         {
           maxAttempts: 3,
@@ -1291,7 +1293,10 @@ async function prepareVideo(
       );
       await updateVideoStatus(
         preparation,
-        "Telegram couldn't retrieve this upload, so it didn't enter the compression queue. It didn't cancel any other video. Please send it again or try a direct video link.",
+        error instanceof TelegramTransportError &&
+          error.reason === "TimeoutError"
+          ? "Telegram took too long to retrieve this upload. It didn't enter the compression queue. Please send it again or try a direct video link."
+          : "Telegram couldn't retrieve this upload, so it didn't enter the compression queue. It didn't cancel any other video. Please send it again or try a direct video link.",
       ).catch(() => undefined);
       return;
     }
@@ -1349,10 +1354,14 @@ async function prepareVideo(
     ).catch(() => undefined);
     let sourceInfo: VideoInfo;
     try {
-      sourceInfo = await inspectVideoInfo(fetched.file_path, (child) => {
-        preparation.child = child;
-        if (preparation.cancelled && child) child.kill("SIGTERM");
-      });
+      sourceInfo = await inspectVideoInfo(
+        fetched.file_path,
+        (child) => {
+          preparation.child = child;
+          if (preparation.cancelled && child) child.kill("SIGTERM");
+        },
+        VIDEO_PREPARATION_PROBE_TIMEOUT_MS,
+      );
     } catch (error) {
       await removeOwnedInput(fetched.file_path);
       await updateVideoStatus(
@@ -1692,10 +1701,14 @@ async function prepareVideoFromUrl(
       preparation,
       `Checking linked video details (${formatBytes(localFile.size)}) before showing compression choices.`,
     ).catch(() => undefined);
-    const sourceInfo = await inspectVideoInfo(inputPath, (child) => {
-      preparation.child = child;
-      if (preparation.cancelled && child) child.kill("SIGTERM");
-    });
+    const sourceInfo = await inspectVideoInfo(
+      inputPath,
+      (child) => {
+        preparation.child = child;
+        if (preparation.cancelled && child) child.kill("SIGTERM");
+      },
+      VIDEO_PREPARATION_PROBE_TIMEOUT_MS,
+    );
     if (preparation.cancelled) {
       await updateVideoStatus(
         preparation,

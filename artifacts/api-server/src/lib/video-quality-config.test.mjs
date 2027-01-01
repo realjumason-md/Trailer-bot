@@ -21,8 +21,8 @@ test("rejects malformed, unordered, or out-of-range CRF ladders", () => {
   }
 });
 
-test("defaults to veryfast and accepts supported x264 presets", () => {
-  assert.equal(parseVideoEncodingPreset(undefined), "veryfast");
+test("defaults to fast and accepts supported x264 presets", () => {
+  assert.equal(parseVideoEncodingPreset(undefined), "fast");
   assert.equal(parseVideoEncodingPreset(" faster "), "faster");
   assert.throws(
     () => parseVideoEncodingPreset("not-a-preset"),
