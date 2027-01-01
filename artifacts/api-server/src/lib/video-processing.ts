@@ -183,11 +183,25 @@ function runProcess(
     let stderrTail = "";
     let progressBuffer = "";
     let timedOut = false;
+    let settled = false;
     let timeoutTimer: NodeJS.Timeout | undefined;
     let forceKillTimer: NodeJS.Timeout | undefined;
     const clearTimers = (): void => {
       if (timeoutTimer) clearTimeout(timeoutTimer);
       if (forceKillTimer) clearTimeout(forceKillTimer);
+    };
+    const settleTimeout = (): void => {
+      if (settled) return;
+      settled = true;
+      clearTimers();
+      child.stdout.destroy();
+      child.stderr.destroy();
+      reject(
+        new VideoProcessingError(
+          "Video processing took too long. Try a shorter video or lower resolution.",
+          "timeout",
+        ),
+      );
     };
 
     child.stdout.setEncoding("utf8");
@@ -224,15 +238,17 @@ function runProcess(
       () => {
         timedOut = true;
         child.kill("SIGTERM");
-        forceKillTimer = setTimeout(
-          () => child.kill("SIGKILL"),
-          FORCE_KILL_GRACE_MS,
-        );
+        forceKillTimer = setTimeout(() => {
+          child.kill("SIGKILL");
+          settleTimeout();
+        }, FORCE_KILL_GRACE_MS);
       },
       Math.max(1, Math.ceil(timeoutMs)),
     );
 
     child.once("error", () => {
+      if (settled) return;
+      settled = true;
       clearTimers();
       reject(
         new VideoProcessingError(
@@ -242,6 +258,8 @@ function runProcess(
       );
     });
     child.once("close", (code, signal) => {
+      if (settled) return;
+      settled = true;
       clearTimers();
       if (timedOut) {
         reject(
@@ -520,7 +538,7 @@ async function encodeCheckpointedSegments(options: {
             "-crf",
             String(crf),
             "-threads",
-            "0",
+            "2",
             "-pix_fmt",
             "yuv420p",
             "-x264-params",
@@ -704,23 +722,34 @@ async function probeVideo(
   onProcess: (child: ChildProcess) => void,
   timeoutMs = MAX_PROBE_DURATION_MS,
 ): Promise<VideoInfo> {
-  const result = await runProcess(
-    "ffprobe",
-    [
-      "-v",
-      "error",
-      "-select_streams",
-      "v:0",
-      "-show_entries",
-      "stream=width,height:format=duration",
-      "-of",
-      "json",
-      inputPath,
-    ],
-    onProcess,
-    undefined,
-    timeoutMs,
-  );
+  let result: ProcessResult;
+  try {
+    result = await runProcess(
+      "ffprobe",
+      [
+        "-v",
+        "error",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=width,height:format=duration",
+        "-of",
+        "json",
+        inputPath,
+      ],
+      onProcess,
+      undefined,
+      timeoutMs,
+    );
+  } catch (error) {
+    if (error instanceof VideoProcessingError && error.code === "timeout") {
+      throw new VideoProcessingError(
+        "Video inspection timed out. Try a shorter or different video.",
+        "timeout",
+      );
+    }
+    throw error;
+  }
 
   try {
     const parsed = JSON.parse(result.stdout) as {
@@ -1027,7 +1056,7 @@ export async function compressVideo(options: {
           "-crf",
           String(crf),
           "-threads",
-          "0",
+          "2",
           "-pix_fmt",
           "yuv420p",
           ...activeAudioCodecArgs,
