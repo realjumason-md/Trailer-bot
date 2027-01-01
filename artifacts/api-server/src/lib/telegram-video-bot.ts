@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { FifoQueue } from "./fifo-queue";
+import { createConcurrencyLimiter } from "./concurrency-limiter";
 import { logger } from "./logger";
 import { compressedVideoFileName } from "./compressed-video-file-name";
 import { retryWithBackoff } from "./retry-with-backoff";
@@ -370,7 +371,8 @@ const pendingInboxReplies = new Map<
 >();
 const PENDING_TTL_MS = 30 * 60 * 1000;
 const LONG_TELEGRAM_FILE_TIMEOUT_MS = 12 * 60 * 60 * 1_000;
-const TELEGRAM_FILE_LOOKUP_TIMEOUT_MS = 25_000;
+const TELEGRAM_FILE_LOOKUP_TIMEOUT_MS = 2 * 60 * 1_000;
+const withTelegramFileLookupSlot = createConcurrencyLimiter(2);
 const VIDEO_PREPARATION_PROBE_TIMEOUT_MS = 75_000;
 const JOB_ARTIFACT_CLEANUP_INTERVAL_MS = 30 * 60 * 1_000;
 const BOT_STATE_HEARTBEAT_INTERVAL_MS = 30_000;
@@ -1265,10 +1267,12 @@ async function prepareVideo(
     try {
       fetched = await retryWithBackoff(
         () =>
-          telegramCall<{ file_path?: string }>(
-            "getFile",
-            { file_id: file.file_id },
-            TELEGRAM_FILE_LOOKUP_TIMEOUT_MS,
+          withTelegramFileLookupSlot(() =>
+            telegramCall<{ file_path?: string }>(
+              "getFile",
+              { file_id: file.file_id },
+              TELEGRAM_FILE_LOOKUP_TIMEOUT_MS,
+            ),
           ),
         {
           maxAttempts: 3,
